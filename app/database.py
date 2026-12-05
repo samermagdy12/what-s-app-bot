@@ -165,6 +165,32 @@ class MessageStore:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_usage_timestamp ON usage(timestamp)"
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_summaries (
+                    chat_id TEXT PRIMARY KEY,
+                    summary TEXT NOT NULL,
+                    last_message_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id TEXT NOT NULL,
+                    fact TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(chat_id, fact)
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_facts_chat "
+                "ON chat_facts(chat_id, id)"
+            )
 
     @staticmethod
     def hash_chat_ref(chat_id: str) -> str:
@@ -594,19 +620,25 @@ class MessageStore:
         self,
         chat_id: str,
         is_group: bool,
-        limit: int,
+        limit: int | None,
         pending_message_id: str | None = None,
     ) -> list[dict[str, str]]:
+        query = """
+            SELECT role, content, is_owner FROM messages
+            WHERE chat_id = ? AND is_group = ?
+                AND (processed = 1 OR message_id = ?)
+            ORDER BY id DESC
+        """
+        parameters: tuple[object, ...] = (
+            chat_id,
+            int(is_group),
+            pending_message_id,
+        )
+        if limit is not None:
+            query += " LIMIT ?"
+            parameters += (limit,)
         with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT role, content, is_owner FROM messages
-                WHERE chat_id = ? AND is_group = ?
-                    AND (processed = 1 OR message_id = ?)
-                ORDER BY id DESC LIMIT ?
-                """,
-                (chat_id, int(is_group), pending_message_id, limit),
-            ).fetchall()
+            rows = connection.execute(query, parameters).fetchall()
         return [
             {
                 "role": str(row["role"]),
@@ -623,23 +655,30 @@ class MessageStore:
         self,
         chat_id: str,
         sender_id: str,
-        limit: int,
+        limit: int | None,
         pending_message_id: str | None = None,
     ) -> list[dict[str, str]]:
+        query = """
+            SELECT role, content, is_owner FROM messages
+            WHERE chat_id = ? AND is_group = 1
+                AND (
+                    (role = 'user' AND sender_id = ?)
+                    OR (role = 'assistant' AND reply_to_sender_id = ?)
+                )
+                AND (processed = 1 OR message_id = ?)
+            ORDER BY id DESC
+        """
+        parameters: tuple[object, ...] = (
+            chat_id,
+            sender_id,
+            sender_id,
+            pending_message_id,
+        )
+        if limit is not None:
+            query += " LIMIT ?"
+            parameters += (limit,)
         with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT role, content, is_owner FROM messages
-                WHERE chat_id = ? AND is_group = 1
-                    AND (
-                        (role = 'user' AND sender_id = ?)
-                        OR (role = 'assistant' AND reply_to_sender_id = ?)
-                    )
-                    AND (processed = 1 OR message_id = ?)
-                ORDER BY id DESC LIMIT ?
-                """,
-                (chat_id, sender_id, sender_id, pending_message_id, limit),
-            ).fetchall()
+            rows = connection.execute(query, parameters).fetchall()
         return [
             {
                 "role": str(row["role"]),
@@ -651,3 +690,236 @@ class MessageStore:
             }
             for row in reversed(rows)
         ]
+
+    def memory_records(
+        self,
+        chat_id: str,
+        is_group: bool,
+        *,
+        sender_id: str | None = None,
+        pending_message_id: str | None = None,
+        through_message_id: str | None = None,
+    ) -> list[dict[str, object]]:
+        query = """
+            SELECT id, message_id, role, content, is_owner, sender_id,
+                reply_to_sender_id, created_at
+            FROM messages
+            WHERE chat_id = ? AND is_group = ?
+                AND (processed = 1 OR message_id = ?)
+        """
+        parameters: tuple[object, ...] = (
+            chat_id,
+            int(is_group),
+            pending_message_id,
+        )
+        if is_group and sender_id is not None:
+            query += """
+                AND (
+                    (role = 'user' AND sender_id = ?)
+                    OR (role = 'assistant' AND reply_to_sender_id = ?)
+                )
+            """
+            parameters += (sender_id, sender_id)
+        if through_message_id is not None:
+            query += """
+                AND id <= (
+                    SELECT id FROM messages WHERE message_id = ?
+                )
+            """
+            parameters += (through_message_id,)
+        query += " ORDER BY id"
+
+        with self._connect() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "message_id": str(row["message_id"]),
+                "role": str(row["role"]),
+                "content": (
+                    _history_content(row, is_group)
+                    if row["role"] == "user"
+                    else str(row["content"])
+                ),
+                "created_at": str(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    def count_user_messages(
+        self,
+        chat_id: str,
+        through_message_id: str | None = None,
+    ) -> int:
+        query = (
+            "SELECT COUNT(*) AS message_count FROM messages "
+            "WHERE chat_id = ? AND role = 'user'"
+        )
+        parameters: tuple[str, ...] = (chat_id,)
+        if through_message_id is not None:
+            query += " AND id <= (SELECT id FROM messages WHERE message_id = ?)"
+            parameters += (through_message_id,)
+        with self._connect() as connection:
+            row = connection.execute(query, parameters).fetchone()
+        return int(row["message_count"])
+
+    def get_chat_summary(self, chat_id: str) -> dict[str, str] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT summary, last_message_id, updated_at
+                FROM chat_summaries WHERE chat_id = ?
+                """,
+                (chat_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "summary": str(row["summary"]),
+            "last_message_id": str(row["last_message_id"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def save_chat_summary(
+        self,
+        chat_id: str,
+        summary: str,
+        last_message_id: str,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO chat_summaries (
+                    chat_id, summary, last_message_id, updated_at
+                )
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    summary = excluded.summary,
+                    last_message_id = excluded.last_message_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    chat_id,
+                    summary,
+                    last_message_id,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+    def get_chat_facts(self, chat_id: str) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, fact, created_at, updated_at FROM chat_facts
+                WHERE chat_id = ? ORDER BY id
+                """,
+                (chat_id,),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "fact": str(row["fact"]),
+                "created_at": str(row["created_at"]),
+                "updated_at": str(row["updated_at"]),
+            }
+            for row in rows
+        ]
+
+    def replace_chat_facts(
+        self,
+        chat_id: str,
+        facts: list[str],
+        limit: int = 40,
+    ) -> None:
+        unique_facts: list[str] = []
+        seen: set[str] = set()
+        for fact in facts:
+            normalized = " ".join(fact.split()).casefold()
+            if normalized and normalized not in seen:
+                unique_facts.append(" ".join(fact.split()))
+                seen.add(normalized)
+            if len(unique_facts) >= limit:
+                break
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM chat_facts WHERE chat_id = ?",
+                (chat_id,),
+            )
+            connection.executemany(
+                """
+                INSERT INTO chat_facts (chat_id, fact, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                [(chat_id, fact, now, now) for fact in unique_facts],
+            )
+
+    def add_chat_fact(
+        self,
+        chat_id: str,
+        fact: str,
+        limit: int = 40,
+        speaker_label: str | None = None,
+    ) -> bool:
+        normalized = " ".join(fact.split())
+        if not normalized:
+            return False
+        if speaker_label is not None:
+            label = _safe_group_label(speaker_label) if speaker_label.strip() else "Owner"
+            normalized = f"{label}: {normalized}"
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as connection:
+            existing_facts = connection.execute(
+                "SELECT fact FROM chat_facts WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchall()
+            if any(
+                str(row["fact"]).casefold() == normalized.casefold()
+                for row in existing_facts
+            ):
+                return False
+            connection.execute(
+                """
+                INSERT INTO chat_facts (chat_id, fact, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (chat_id, normalized, now, now),
+            )
+            connection.execute(
+                """
+                DELETE FROM chat_facts WHERE chat_id = ? AND id NOT IN (
+                    SELECT id FROM chat_facts WHERE chat_id = ?
+                    ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (chat_id, chat_id, limit),
+            )
+        return True
+
+    def delete_chat_fact_at(self, chat_id: str, position: int) -> bool:
+        if position < 1:
+            return False
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id FROM chat_facts WHERE chat_id = ?
+                ORDER BY id LIMIT 1 OFFSET ?
+                """,
+                (chat_id, position - 1),
+            ).fetchone()
+            if row is None:
+                return False
+            connection.execute(
+                "DELETE FROM chat_facts WHERE chat_id = ? AND id = ?",
+                (chat_id, int(row["id"])),
+            )
+        return True
+
+    def clear_chat_memory(self, chat_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM chat_facts WHERE chat_id = ?", (chat_id,))
+            connection.execute(
+                "DELETE FROM chat_summaries WHERE chat_id = ?",
+                (chat_id,),
+            )

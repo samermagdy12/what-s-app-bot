@@ -6,10 +6,146 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app.config import Settings
-from app.gemini import GeminiClient
+from app.gemini import (
+    GeminiClient,
+    estimate_history_tokens,
+    trim_history_to_token_budget,
+)
 
 
 class GeminiClientTests(unittest.TestCase):
+    def test_history_budget_keeps_newest_messages_and_estimates_tokens(self) -> None:
+        history = [
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "older"},
+            {"role": "user", "content": "recent message"},
+        ]
+
+        selected, tokens_used = trim_history_to_token_budget(history, 15)
+
+        self.assertEqual(selected, history[1:])
+        self.assertEqual(tokens_used, 15)
+        self.assertEqual(estimate_history_tokens(selected), 15)
+
+    def test_generation_includes_background_blocks_before_history_and_new_message(self) -> None:
+        captured: dict[str, object] = {}
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            captured["payload"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": "Answer"}]}}]},
+            )
+
+        async def run() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(respond)
+            ) as client:
+                await GeminiClient(
+                    Settings(gemini_api_key="test-key"),
+                    client,
+                ).generate(
+                    [
+                        {"role": "user", "content": "Earlier question"},
+                        {"role": "assistant", "content": "Earlier answer"},
+                        {"role": "user", "content": "New question"},
+                    ],
+                    100,
+                    memory_facts=["Alice prefers tea."],
+                    memory_summary="Alice asked about tea.",
+                )
+
+        asyncio.run(run())
+        payload = captured["payload"]
+        system_instruction = payload["systemInstruction"]["parts"][0]["text"]
+        self.assertLess(
+            system_instruction.index("Known facts about this chat"),
+            system_instruction.index("Summary of earlier conversation"),
+        )
+        self.assertIn("background context; do not repeat unless relevant", system_instruction)
+        self.assertEqual(
+            [item["parts"][0]["text"] for item in payload["contents"]],
+            ["Earlier question", "Earlier answer", "New question"],
+        )
+
+    def test_memory_requests_use_summary_model_minimal_thinking_and_record_usage(self) -> None:
+        requests: list[dict[str, object]] = []
+        usage_records: list[dict[str, object]] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            requests.append(payload)
+            if payload["generationConfig"].get("responseMimeType") == "application/json":
+                answer = json.dumps(
+                    [
+                        "Alice: prefers tea",
+                        "Alice: PREFERS TEA",
+                        "API key is secret",
+                    ]
+                )
+            else:
+                answer = "Alice prefers tea."
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [{"content": {"parts": [{"text": answer}]}}],
+                    "usageMetadata": {
+                        "promptTokenCount": 20,
+                        "candidatesTokenCount": 5,
+                        "thoughtsTokenCount": 1,
+                    },
+                },
+            )
+
+        def record_usage(**usage: object) -> None:
+            usage_records.append(usage)
+
+        async def run() -> tuple[str, list[str]]:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(respond)
+            ) as client:
+                memory_client = GeminiClient(
+                    Settings(
+                        gemini_api_key="test-key",
+                        gemini_model="gemini-3.8-flash",
+                        summary_model="gemini-3.5-flash-lite",
+                    ),
+                    client,
+                    record_usage,
+                )
+                summary = await memory_client.summarize_chat(
+                    [{"role": "user", "content": "Alice: I prefer tea."}],
+                    "",
+                    is_group=True,
+                    chat_ref="hashed-chat",
+                )
+                facts = await memory_client.extract_chat_facts(
+                    [{"role": "user", "content": "Alice: I prefer tea."}],
+                    ["Alice: prefers coffee"],
+                    is_group=True,
+                    chat_ref="hashed-chat",
+                )
+                return summary, facts
+
+        summary, facts = asyncio.run(run())
+
+        self.assertEqual(summary, "Alice prefers tea.")
+        self.assertEqual(facts, ["Alice: prefers tea"])
+        self.assertEqual(len(requests), 2)
+        for payload in requests:
+            self.assertEqual(
+                payload["generationConfig"]["thinkingConfig"],
+                {"thinkingLevel": "MINIMAL"},
+            )
+        self.assertIn(
+            "Alice: prefers coffee",
+            requests[1]["systemInstruction"]["parts"][0]["text"],
+        )
+        self.assertEqual(
+            [record["kind"] for record in usage_records],
+            ["summary", "facts"],
+        )
+
     def test_sticker_uses_inline_webp_and_records_usage_metadata(self) -> None:
         captured: dict[str, object] = {}
         usage_records: list[dict[str, object]] = []
@@ -208,7 +344,7 @@ class GeminiClientTests(unittest.TestCase):
             self.assertFalse(asyncio.run(run()))
         self.assertNotIn("sensitive message text", "\n".join(captured.output))
 
-    def test_sends_limited_history_with_timeout_and_token_cap(self) -> None:
+    def test_sends_history_within_token_budget_and_timeout_cap(self) -> None:
         captured: dict[str, object] = {}
 
         def respond(request: httpx.Request) -> httpx.Response:
@@ -224,7 +360,7 @@ class GeminiClientTests(unittest.TestCase):
                 return await GeminiClient(
                     Settings(
                         gemini_api_key="test-key",
-                        history_limit=2,
+                        history_token_budget=10,
                         gemini_timeout_seconds=60,
                     ),
                     client,

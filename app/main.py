@@ -26,7 +26,12 @@ from app.commands import (
 )
 from app.config import Settings, get_settings
 from app.database import MessageStore
-from app.gemini import GeminiClient
+from app.gemini import (
+    GeminiClient,
+    estimate_history_tokens,
+    filter_sensitive_facts,
+    trim_history_to_token_budget,
+)
 from app.models import IncomingMessage
 from app.policy import (
     ReplyStatus,
@@ -43,6 +48,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 MAX_STICKER_BYTES = 300 * 1024
+MAX_CHAT_FACTS = 40
+SUMMARY_INPUT_TOKEN_BUDGET = 6000
 MODELS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
@@ -79,6 +86,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     model_cache_models: list[str] = []
     model_cache_lock = asyncio.Lock()
     not_owner_reply_throttle = NotOwnerReplyThrottle()
+    memory_locks: dict[str, asyncio.Lock] = {}
+    memory_tasks: set[asyncio.Task[None]] = set()
 
     async def generation_models() -> list[str]:
         nonlocal model_cache_loaded_at, model_cache_models
@@ -262,7 +271,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 f"Private conversation: {config.active_conversation_minutes} min | "
                 f"Group rate limit: {group_rate_limit} | "
                 f"Group follow-up: {config.group_followup_minutes} min | "
-                f"Group history: {config.group_history_limit} messages | "
+                f"Private history budget: {config.history_token_budget} tokens | "
+                f"Group history budget: {config.group_history_token_budget} tokens | "
                 f"Group filler filter: "
                 f"{'on' if config.group_ignored_fillers.strip() else 'off'} | "
                 f"Group intent check: "
@@ -283,6 +293,98 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     config.group_ai_intent_check = enabled
                     response_text = (
                         f"Group intent check {'enabled' if enabled else 'disabled'}."
+                    )
+        elif command_name == "memory":
+            if arguments:
+                response_text = "Usage: /memory."
+            else:
+                try:
+                    facts, summary = await asyncio.gather(
+                        asyncio.to_thread(store.get_chat_facts, message.chat_id),
+                        asyncio.to_thread(store.get_chat_summary, message.chat_id),
+                    )
+                except sqlite3.Error:
+                    logger.exception("Could not read chat memory")
+                    response_text = "Could not read this chat's memory."
+                else:
+                    lines = ["Saved facts:"]
+                    lines.extend(
+                        f"{index}. {fact['fact']}"
+                        for index, fact in enumerate(facts, start=1)
+                    )
+                    if not facts:
+                        lines.append("None.")
+                    summary_words = (
+                        len(summary["summary"].split()) if summary else 0
+                    )
+                    lines.append(f"Earlier summary: {summary_words} words.")
+                    response_text = "\n".join(lines)
+        elif command_name == "forget":
+            chat_lock = memory_locks.setdefault(
+                store.hash_chat_ref(message.chat_id),
+                asyncio.Lock(),
+            )
+            if not arguments:
+                try:
+                    async with chat_lock:
+                        await asyncio.to_thread(
+                            store.clear_chat_memory,
+                            message.chat_id,
+                        )
+                except sqlite3.Error:
+                    logger.exception("Could not clear chat memory")
+                    response_text = "Could not clear this chat's memory."
+                else:
+                    response_text = "Memory cleared for this chat."
+            elif len(arguments) == 1 and arguments[0].isdigit():
+                try:
+                    async with chat_lock:
+                        removed = await asyncio.to_thread(
+                            store.delete_chat_fact_at,
+                            message.chat_id,
+                            int(arguments[0]),
+                        )
+                except sqlite3.Error:
+                    logger.exception("Could not remove chat fact")
+                    response_text = "Could not remove that fact."
+                else:
+                    response_text = (
+                        f"Removed fact {arguments[0]}."
+                        if removed
+                        else "No fact found at that number."
+                    )
+            else:
+                response_text = "Usage: /forget [fact number]."
+        elif command_name == "remember":
+            fact = " ".join(arguments).strip()
+            if not fact:
+                response_text = "Usage: /remember <text>."
+            elif not filter_sensitive_facts([fact]):
+                response_text = (
+                    "This may contain sensitive information and was not saved."
+                )
+            else:
+                chat_lock = memory_locks.setdefault(
+                    store.hash_chat_ref(message.chat_id),
+                    asyncio.Lock(),
+                )
+                try:
+                    async with chat_lock:
+                        added = await asyncio.to_thread(
+                            store.add_chat_fact,
+                            message.chat_id,
+                            fact,
+                            MAX_CHAT_FACTS,
+                            message.sender_name if message.is_group else None,
+                        )
+                except sqlite3.Error:
+                    logger.exception("Could not save chat fact")
+                    response_text = "Could not save that fact."
+                else:
+                    response_text = (
+                        "Fact saved for this chat."
+                        if added
+                        else "That fact is already saved."
                     )
         elif command_name == "pause":
             try:
@@ -319,6 +421,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application = FastAPI(title="Egyptian Arabic WhatsApp Bot", lifespan=lifespan)
     application.state.store = store
+    application.state.memory_tasks = memory_tasks
+    application.state.memory_locks = memory_locks
 
     def log_total_time(message_id: str, started_at: float) -> None:
         logger.info(
@@ -326,6 +430,231 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             perf_counter() - started_at,
             message_id,
         )
+
+    async def load_chat_memory(message: IncomingMessage) -> tuple[list[str], str | None]:
+        try:
+            facts, summary = await asyncio.gather(
+                asyncio.to_thread(store.get_chat_facts, message.chat_id),
+                asyncio.to_thread(store.get_chat_summary, message.chat_id),
+            )
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Could not load chat memory (error_type=%s)",
+                type(exc).__name__,
+            )
+            return [], None
+        return (
+            [str(fact["fact"]) for fact in facts],
+            summary["summary"] if summary else None,
+        )
+
+    def summary_batch(
+        records: list[dict[str, object]],
+    ) -> list[dict[str, str]]:
+        batch: list[dict[str, str]] = []
+        token_count = 0
+        for record in records:
+            item = {
+                "role": str(record["role"]),
+                "content": str(record["content"]),
+            }
+            item_tokens = estimate_history_tokens([item])
+            if batch and token_count + item_tokens > SUMMARY_INPUT_TOKEN_BUDGET:
+                break
+            batch.append(item)
+            token_count += item_tokens
+        return batch
+
+    async def maintain_chat_memory(message: IncomingMessage) -> None:
+        lock_key = store.hash_chat_ref(message.chat_id)
+        lock = memory_locks.setdefault(lock_key, asyncio.Lock())
+        async with lock:
+            try:
+                records = await asyncio.to_thread(
+                    store.memory_records,
+                    message.chat_id,
+                    message.is_group,
+                )
+                relevant_records = (
+                    await asyncio.to_thread(
+                        store.memory_records,
+                        message.chat_id,
+                        True,
+                        sender_id=message.sender_id,
+                    )
+                    if message.is_group
+                    else records
+                )
+                summary_state = await asyncio.to_thread(
+                    store.get_chat_summary,
+                    message.chat_id,
+                )
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "Could not prepare chat memory update (error_type=%s)",
+                    type(exc).__name__,
+                )
+                return
+
+            recent, _ = trim_history_to_token_budget(
+                [
+                    {
+                        "role": str(record["role"]),
+                        "content": str(record["content"]),
+                    }
+                    for record in relevant_records
+                ],
+                (
+                    config.group_history_token_budget
+                    if message.is_group
+                    else config.history_token_budget
+                ),
+            )
+            recent_count = len(recent)
+            recent_start_id = (
+                int(relevant_records[-recent_count]["id"])
+                if recent_count
+                else (int(relevant_records[-1]["id"]) + 1 if relevant_records else 0)
+            )
+            summary_cursor = summary_state["last_message_id"] if summary_state else ""
+            cursor_record = next(
+                (
+                    record
+                    for record in records
+                    if record["message_id"] == summary_cursor
+                ),
+                None,
+            )
+            cursor_id = int(cursor_record["id"]) if cursor_record else 0
+            older_records = [
+                record
+                for record in records
+                if cursor_id < int(record["id"]) < recent_start_id
+            ]
+
+            if len(older_records) > config.summary_trigger_messages:
+                batch = summary_batch(older_records)
+                if batch:
+                    summary_started = perf_counter()
+                    try:
+                        updated_summary = await gemini.summarize_chat(
+                            batch,
+                            summary_state["summary"] if summary_state else "",
+                            is_group=message.is_group,
+                            chat_ref=lock_key,
+                        )
+                        last_message_id = str(
+                            older_records[len(batch) - 1]["message_id"]
+                        )
+                        await asyncio.to_thread(
+                            store.save_chat_summary,
+                            message.chat_id,
+                            updated_summary,
+                            last_message_id,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Chat summary job failed duration_seconds=%.3f "
+                            "(error_type=%s)",
+                            perf_counter() - summary_started,
+                            type(exc).__name__,
+                        )
+                    else:
+                        logger.info(
+                            "Chat summary job completed duration_seconds=%.3f",
+                            perf_counter() - summary_started,
+                        )
+
+            try:
+                user_message_count = await asyncio.to_thread(
+                    store.count_user_messages,
+                    message.chat_id,
+                    message.message_id,
+                )
+                if user_message_count % config.fact_extract_every_n_messages != 0:
+                    return
+                fact_records = await asyncio.to_thread(
+                    store.memory_records,
+                    message.chat_id,
+                    message.is_group,
+                    through_message_id=message.message_id,
+                )
+                user_records = [
+                    record for record in fact_records if record["role"] == "user"
+                ]
+                recent_user_records = user_records[
+                    -config.fact_extract_every_n_messages :
+                ]
+                if not recent_user_records:
+                    return
+                first_fact_record_id = int(recent_user_records[0]["id"])
+                fact_records = [
+                    record for record in fact_records
+                    if int(record["id"]) >= first_fact_record_id
+                ]
+                existing_facts = await asyncio.to_thread(
+                    store.get_chat_facts,
+                    message.chat_id,
+                )
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "Could not prepare fact extraction (error_type=%s)",
+                    type(exc).__name__,
+                )
+                return
+
+            facts_started = perf_counter()
+            try:
+                extracted_facts = await gemini.extract_chat_facts(
+                    [
+                        {
+                            "role": str(record["role"]),
+                            "content": str(record["content"]),
+                        }
+                        for record in fact_records
+                    ],
+                    [str(fact["fact"]) for fact in existing_facts],
+                    is_group=message.is_group,
+                    chat_ref=lock_key,
+                )
+                safe_facts = filter_sensitive_facts(extracted_facts)[:MAX_CHAT_FACTS]
+                await asyncio.to_thread(
+                    store.replace_chat_facts,
+                    message.chat_id,
+                    safe_facts,
+                    MAX_CHAT_FACTS,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Chat fact extraction failed duration_seconds=%.3f "
+                    "(error_type=%s)",
+                    perf_counter() - facts_started,
+                    type(exc).__name__,
+                )
+            else:
+                logger.info(
+                    "Chat fact extraction completed duration_seconds=%.3f",
+                    perf_counter() - facts_started,
+                )
+
+    def schedule_memory_maintenance(message: IncomingMessage) -> None:
+        task = asyncio.create_task(maintain_chat_memory(message))
+        memory_tasks.add(task)
+
+        def finish_memory_task(completed_task: asyncio.Task[None]) -> None:
+            memory_tasks.discard(completed_task)
+            if completed_task.cancelled():
+                return
+            error = completed_task.exception()
+            if error is not None:
+                logger.error(
+                    "Chat memory background task failed (error_type=%s)",
+                    type(error).__name__,
+                )
+
+        task.add_done_callback(finish_memory_task)
+
+    application.state.maintain_chat_memory = maintain_chat_memory
 
     async def process_message(
         message: IncomingMessage,
@@ -360,21 +689,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             if reply_history is None:
                 if message.is_group:
-                    reply_history = await asyncio.to_thread(
+                    history_task = asyncio.to_thread(
                         store.group_conversation_history,
                         message.chat_id,
                         message.sender_id,
-                        config.group_history_limit,
+                        None,
                         message.message_id,
                     )
                 else:
-                    reply_history = await asyncio.to_thread(
+                    history_task = asyncio.to_thread(
                         store.history,
                         message.chat_id,
                         False,
-                        config.history_limit + 1,
+                        None,
                         message.message_id,
                     )
+                reply_history, (memory_facts, memory_summary) = await asyncio.gather(
+                    history_task,
+                    load_chat_memory(message),
+                )
+            else:
+                memory_facts, memory_summary = await load_chat_memory(message)
         except sqlite3.Error:
             logger.exception(
                 "Could not load reply history (message_id=%s)",
@@ -393,12 +728,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     sticker_base64=message.sticker_base64,
                     sticker_mime_type=message.sticker_mime_type,
                     chat_ref=store.hash_chat_ref(message.chat_id),
+                    memory_facts=memory_facts,
+                    memory_summary=memory_summary,
+                    is_group=message.is_group,
                 )
             else:
                 answer = await gemini.generate(
                     reply_history,
                     config.max_response_chars,
                     chat_ref=store.hash_chat_ref(message.chat_id),
+                    memory_facts=memory_facts,
+                    memory_summary=memory_summary,
+                    is_group=message.is_group,
                 )
         except (
             httpx.HTTPError,
@@ -512,6 +853,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             message.message_id,
             message.is_group,
         )
+        schedule_memory_maintenance(message)
         log_total_time(message.message_id, request_started_at)
 
     async def process_ambiguous_message(
@@ -530,7 +872,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     store.group_conversation_history,
                     message.chat_id,
                     message.sender_id,
-                    config.group_history_limit,
+                    None,
                     message.message_id,
                 ),
             )

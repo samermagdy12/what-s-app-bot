@@ -19,7 +19,11 @@ class Settings(BaseSettings):
     group_window_minutes: int = Field(default=10, ge=1)
     group_followup_minutes: int = Field(default=3, ge=1)
     group_ai_intent_check: bool = True
-    group_history_limit: int = Field(default=6, ge=1)
+    history_token_budget: int = Field(default=6000, ge=1)
+    group_history_token_budget: int = Field(default=4000, ge=1)
+    summary_trigger_messages: int = Field(default=20, ge=1)
+    summary_model: str = "gemini-3.5-flash-lite"
+    fact_extract_every_n_messages: int = Field(default=15, ge=1)
     group_ignored_fillers: str = "ههه,تمام,اوك,اوكي,ok"
     owner_numbers: str = ""
     allow_whoami: bool = False
@@ -28,7 +32,6 @@ class Settings(BaseSettings):
     bridge_url: str = "http://127.0.0.1:3001"
     database_path: str = "data/whatsapp_bot.db"
     bot_name: str = "جمبلياص"
-    history_limit: int = Field(default=20, ge=1)
     max_response_chars: int = 1800
     host: str = "127.0.0.1"
     port: int = 8000

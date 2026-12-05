@@ -122,14 +122,26 @@ endpoint requires `X-Webhook-Token`, while the local send endpoint requires
   (default 3), but follow-ups are
   checked by an optional, fail-closed Gemini intent classifier
   (`GROUP_AI_INTENT_CHECK`, default enabled). Group prompts include only that
-  member's messages and bot replies, capped at `GROUP_HISTORY_LIMIT` (default
-  6). Group reply rate limiting is off by default. Set `GROUP_MAX_REPLIES` to a
-  positive number to cap replies per `GROUP_WINDOW_MINUTES` sliding window;
-  `0` or an empty value disables the limit.
+  member's messages and bot replies, selected by `GROUP_HISTORY_TOKEN_BUDGET`
+  (default 4000 estimated tokens). Private history uses
+  `HISTORY_TOKEN_BUDGET` (default 6000 estimated tokens). The estimate is one
+  token per three characters, plus small per-message overhead. Group reply rate
+  limiting is off by default. Set `GROUP_MAX_REPLIES` to a positive number to
+  cap replies per `GROUP_WINDOW_MINUTES` sliding window; `0` or an empty value
+  disables the limit.
   The bridge filters messages sent by the bot itself before forwarding inbound
   events.
 - Conversation history is held in SQLite. Group JIDs and private-chat JIDs are
   queried independently; group history is never mixed with private history.
+- Older messages are compacted into a per-chat rolling summary after
+  `SUMMARY_TRIGGER_MESSAGES` older messages (default 20). Durable facts are
+  extracted every `FACT_EXTRACT_EVERY_N_MESSAGES` user messages (default 15),
+  with a maximum of 40 saved facts. Both jobs run after replies and keep chat
+  data isolated. Extraction prompts exclude credentials, payment-card and ID
+  numbers, health details, and information the speaker asked not to remember.
+  Use `/memory`, `/remember <text>`, and `/forget [fact number]` in the relevant
+  private chat or group to inspect or manage its memory; these commands are
+  owner-only.
 - Slash commands are handled before reply policy/model generation. Non-owners
   can use only `/help`; owner commands include `/model`, `/models`, `/usage`,
   `/status`, `/intent`, `/pause`, and `/resume`. Current model, intent-check,
@@ -186,14 +198,17 @@ are placeholders only. For two independent long random tokens in PowerShell:
 | `ALLOW_WHOAMI` | Temporarily allow `/whoami` | `false` |
 | `ENABLE_TYPING_INDICATOR` | Send typing presence while replying | `true` |
 | `QUOTE_REPLIES` | Quote mode: `groups`, `all`, or `off` | `all` |
-| `HISTORY_LIMIT` | Private conversation history length | `20` |
 | `MAX_RESPONSE_CHARS` | Maximum reply length | `1800` |
 | `ACTIVE_CONVERSATION_MINUTES` | Private-chat active window | `10` |
 | `GROUP_MAX_REPLIES` | Group rate-limit count; `0` disables it | `0` |
 | `GROUP_WINDOW_MINUTES` | Group rate-limit window | `10` |
 | `GROUP_FOLLOWUP_MINUTES` | Group follow-up window | `3` |
 | `GROUP_AI_INTENT_CHECK` | Use Gemini to check group follow-ups | `true` |
-| `GROUP_HISTORY_LIMIT` | Group history length | `6` |
+| `HISTORY_TOKEN_BUDGET` | Private recent-history token estimate budget | `6000` |
+| `GROUP_HISTORY_TOKEN_BUDGET` | Group recent-history token estimate budget | `4000` |
+| `SUMMARY_TRIGGER_MESSAGES` | Older messages before rolling summary | `20` |
+| `SUMMARY_MODEL` | Model used for summary and fact updates | `gemini-3.5-flash-lite` |
+| `FACT_EXTRACT_EVERY_N_MESSAGES` | User-message interval for fact updates | `15` |
 | `GROUP_IGNORED_FILLERS` | Comma-separated group filler words | `ok,okay` |
 | `HOST`, `PORT` | FastAPI bind address and port | `127.0.0.1`, `8000` |
 | `DATABASE_PATH` | Relative SQLite database path | `data/whatsapp_bot.db` |

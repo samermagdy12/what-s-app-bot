@@ -1685,6 +1685,142 @@ class WebhookTests(unittest.TestCase):
             )
             self.assertNotIn("AQID", str(history))
 
+    def test_memory_commands_are_owner_only_and_never_enter_history(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=str(Path(directory) / "messages.db"),
+                owner_numbers="123@lid",
+            )
+            gemini = StubGemini()
+            bridge = StubBridge()
+            commands = [
+                ("non-owner-remember", "/remember Unauthorized fact", "other@s.whatsapp.net"),
+                ("owner-remember", "/remember Likes tea", "123@lid"),
+                ("owner-memory", "/memory", "123@lid"),
+                ("owner-forget-fact", "/forget 1", "123@lid"),
+                ("owner-remember-again", "/remember Likes coffee", "123@lid"),
+                ("owner-forget-all", "/forget", "123@lid"),
+                ("owner-memory-empty", "/memory", "123@lid"),
+            ]
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    responses = [
+                        client.post(
+                            "/webhooks/whatsapp",
+                            headers={"X-Webhook-Token": "webhook-secret"},
+                            json={
+                                "message_id": message_id,
+                                "chat_id": "memory-command-chat",
+                                "sender_id": sender_id,
+                                "text": text,
+                                "is_group": False,
+                            },
+                        )
+                        for message_id, text, sender_id in commands
+                    ]
+                    facts = client.app.state.store.get_chat_facts(
+                        "memory-command-chat"
+                    )
+                    history = client.app.state.store.history(
+                        "memory-command-chat",
+                        False,
+                        None,
+                    )
+
+            self.assertTrue(
+                all(response.json() == {"status": "command"} for response in responses)
+            )
+            self.assertEqual(bridge.sent[0][1], NOT_OWNER_TEXT)
+            self.assertIn("Likes tea", bridge.sent[2][1])
+            self.assertEqual(bridge.sent[3][1], "Removed fact 1.")
+            self.assertEqual(bridge.sent[5][1], "Memory cleared for this chat.")
+            self.assertIn("None.", bridge.sent[6][1])
+            self.assertEqual(facts, [])
+            self.assertEqual(history, [])
+            self.assertEqual(gemini.histories, [])
+
+    def test_reply_is_sent_even_when_background_memory_jobs_fail(self) -> None:
+        class FailingMemoryGemini(StubGemini):
+            async def summarize_chat(
+                self,
+                messages: list[dict[str, str]],
+                previous_summary: str,
+                *,
+                is_group: bool,
+                chat_ref: str,
+            ) -> str:
+                raise RuntimeError("memory summary failed")
+
+            async def extract_chat_facts(
+                self,
+                messages: list[dict[str, str]],
+                existing_facts: list[str],
+                *,
+                is_group: bool,
+                chat_ref: str,
+            ) -> list[str]:
+                raise RuntimeError("memory extraction failed")
+
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=str(Path(directory) / "messages.db"),
+                history_token_budget=1,
+                summary_trigger_messages=1,
+                fact_extract_every_n_messages=1,
+            )
+            gemini = FailingMemoryGemini()
+            bridge = StubBridge()
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    for index in range(2):
+                        message_id = f"prior-{index}"
+                        client.app.state.store.save_incoming(
+                            {
+                                "message_id": message_id,
+                                "chat_id": "private-chat",
+                                "sender_id": "sender",
+                                "text": f"Prior message {index}",
+                                "is_group": False,
+                            }
+                        )
+                        client.app.state.store.mark_processed(message_id)
+                        client.app.state.store.add_assistant_message(
+                            "private-chat",
+                            False,
+                            f"Prior reply {index}",
+                        )
+                    response = client.post(
+                        "/webhooks/whatsapp",
+                        headers={"X-Webhook-Token": "webhook-secret"},
+                        json={
+                            "message_id": "memory-job-failure",
+                            "chat_id": "private-chat",
+                            "sender_id": "sender",
+                            "text": "Question?",
+                            "is_group": False,
+                        },
+                    )
+
+            self.assertEqual(response.json(), {"status": "accepted"})
+            self.assertEqual(len(gemini.histories), 1)
+            self.assertEqual(len(bridge.sent), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

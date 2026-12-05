@@ -11,12 +11,28 @@ HELP_TEXT = """Available commands (owner only, except /help):
 /usage [today|week|all] - Show Gemini call counts and token usage by kind, model and chat.
 /status - Show the current model, uptime, active settings and paused state.
 /intent on|off - Turn the group intent check on or off.
+/memory - Show this chat's saved facts and summary length.
+/forget [fact number] - Clear this chat's memory or remove one fact.
+/remember <text> - Save a fact for this chat.
 /pause - Stop all bot replies (owner commands keep working).
 /resume - Resume bot replies."""
 NOT_OWNER_TEXT = "Only the owner can use this command."
 UNKNOWN_COMMAND_TEXT = "Unknown command. Send /help for the list."
 KNOWN_COMMANDS = frozenset(
-    {"help", "model", "models", "usage", "status", "intent", "pause", "resume", "whoami"}
+    {
+        "help",
+        "model",
+        "models",
+        "usage",
+        "status",
+        "intent",
+        "memory",
+        "forget",
+        "remember",
+        "pause",
+        "resume",
+        "whoami",
+    }
 )
 NOT_OWNER_REPLY_INTERVAL_SECONDS = 60.0
 

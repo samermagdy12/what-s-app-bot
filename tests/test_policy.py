@@ -33,7 +33,8 @@ class ReplyPolicyTests(unittest.TestCase):
         self.assertEqual(settings.group_window_minutes, 10)
         self.assertEqual(settings.group_followup_minutes, 3)
         self.assertTrue(settings.group_ai_intent_check)
-        self.assertEqual(settings.group_history_limit, 6)
+        self.assertEqual(settings.history_token_budget, 6000)
+        self.assertEqual(settings.group_history_token_budget, 4000)
 
     def test_empty_group_reply_limit_disables_rate_limit(self) -> None:
         with patch.dict(os.environ, {"GROUP_MAX_REPLIES": ""}):
