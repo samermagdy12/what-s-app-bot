@@ -1,31 +1,43 @@
+# Secrets and local credentials
 .env
 .env.*
 !.env.example
-.venv/
-venv/
-env/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-data/
-*.db
-*.sqlite
-*.sqlite3
-*.db-journal
-*.sqlite-journal
 auth_state/
-**/auth_state/
-*.session
-*.session-*
-bridge/node_modules/
-node_modules/
-logs/
-*.log
-*.tmp
-*.temp
-*.swp
-*.bak
+bridge/auth_state/
+credentials.json
+token.json
 *.pem
 *.key
 secrets.*
-credentials.*
+
+# Runtime data (keep the directory placeholder only)
+data/*
+!data/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node.js
+node_modules/
+bridge/node_modules/
+*.session
+*.session-*
+
+# Local tooling and build output
+*.log
+logs/
+.vscode/
+.idea/
+dist/
+build/

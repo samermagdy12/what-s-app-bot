@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
@@ -19,14 +20,123 @@ const webhookToken = process.env.WEBHOOK_TOKEN;
 const bridgeToken = process.env.BRIDGE_TOKEN;
 const authDirectory = process.env.WHATSAPP_AUTH_DIR || 'auth_state';
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+const MAX_STICKER_BYTES = 300 * 1024;
+const RECENT_MESSAGE_LIMIT = 500;
+const RECENT_MESSAGE_TTL_MS = 30 * 60 * 1000;
+const PRESENCE_REFRESH_MS = 8 * 1000;
+const PRESENCE_TIMEOUT_MS = 30 * 1000;
+const mediaLogger = pino({ level: 'silent' });
 
-if (!webhookToken || !bridgeToken) {
+if (process.env.NODE_ENV !== 'test' && (!webhookToken || !bridgeToken)) {
   throw new Error('WEBHOOK_TOKEN and BRIDGE_TOKEN must be configured');
 }
 
 let socket;
+let reconnectAttempts = 0;
 const app = express();
 app.use(express.json({ limit: '1mb' }));
+const recentMessages = new Map();
+const activePresence = new Map();
+
+export function getQuoteOptions(cache, messageId, chatId, now = Date.now()) {
+  if (!messageId) return undefined;
+  const cached = cache.get(messageId);
+  if (!cached) return undefined;
+  if (cached.expiresAt <= now || cached.chatId !== chatId) {
+    if (cached.expiresAt <= now) cache.delete(messageId);
+    return undefined;
+  }
+  return { quoted: cached.message };
+}
+
+function rememberMessageForQuote(message) {
+  const messageId = message.key?.id;
+  if (!messageId) return;
+  const now = Date.now();
+  for (const [cachedId, cached] of recentMessages) {
+    if (cached.expiresAt <= now) recentMessages.delete(cachedId);
+  }
+
+  const key = {
+    remoteJid: message.key.remoteJid,
+    id: message.key.id,
+    fromMe: message.key.fromMe,
+    ...(message.key.participant ? { participant: message.key.participant } : {}),
+    ...(message.key.remoteJidAlt ? { remoteJidAlt: message.key.remoteJidAlt } : {}),
+    ...(message.key.participantAlt ? { participantAlt: message.key.participantAlt } : {}),
+  };
+  const quoteMessage = {
+    key,
+    message: message.message,
+    ...(message.messageTimestamp !== undefined
+      ? { messageTimestamp: message.messageTimestamp }
+      : {}),
+    ...(message.pushName ? { pushName: message.pushName } : {}),
+  };
+  recentMessages.delete(messageId);
+  recentMessages.set(messageId, {
+    chatId: message.key.remoteJid,
+    message: quoteMessage,
+    expiresAt: now + RECENT_MESSAGE_TTL_MS,
+  });
+  while (recentMessages.size > RECENT_MESSAGE_LIMIT) {
+    recentMessages.delete(recentMessages.keys().next().value);
+  }
+}
+
+function isAuthorized(request) {
+  const provided = Buffer.from(request.get('X-Bridge-Token') || '');
+  const expected = Buffer.from(bridgeToken || '');
+  return provided.length === expected.length && timingSafeEqual(provided, expected);
+}
+
+function clearPresenceTimers(chatId) {
+  const current = activePresence.get(chatId);
+  if (!current) return false;
+  clearInterval(current.interval);
+  clearTimeout(current.timeout);
+  activePresence.delete(chatId);
+  return true;
+}
+
+async function stopPresence(chatId, force = false) {
+  const wasActive = clearPresenceTimers(chatId);
+  if (socket?.user && (force || wasActive)) {
+    await socket.sendPresenceUpdate('paused', chatId);
+  }
+}
+
+function logPresenceFailure(error, message) {
+  logger.warn(
+    { errorType: error instanceof Error ? error.name : 'Error' },
+    message,
+  );
+}
+
+async function startPresence(chatId) {
+  clearPresenceTimers(chatId);
+  const state = {};
+  activePresence.set(chatId, state);
+  state.interval = setInterval(() => {
+    if (activePresence.get(chatId) !== state || !socket?.user) return;
+    socket.sendPresenceUpdate('composing', chatId).catch((error) => {
+      logPresenceFailure(error, 'Typing presence refresh failed');
+    });
+  }, PRESENCE_REFRESH_MS);
+  state.timeout = setTimeout(() => {
+    stopPresence(chatId).catch((error) => {
+      logPresenceFailure(error, 'Typing presence timeout cleanup failed');
+    });
+  }, PRESENCE_TIMEOUT_MS);
+  try {
+    await socket.sendPresenceUpdate('composing', chatId);
+  } catch (error) {
+    await stopPresence(chatId).catch((stopError) => {
+      logPresenceFailure(stopError, 'Typing presence cleanup failed');
+    });
+    throw error;
+  }
+}
 
 function extractText(message) {
   const content = message.message || {};
@@ -72,7 +182,6 @@ async function connect() {
     auth: state,
     logger: pino({ level: 'silent' }),
     browser: Browsers.ubuntu('Chrome'),
-    printQRInTerminal: false,
   });
   socket.ev.on('creds.update', saveCreds);
   socket.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
@@ -80,12 +189,22 @@ async function connect() {
       logger.info('Scan this QR with the dedicated WhatsApp number:');
       qrcode.generate(qr, { small: true });
     }
-    if (connection === 'open') logger.info('WhatsApp connected');
+    if (connection === 'open') {
+      reconnectAttempts = 0;
+      logger.info('WhatsApp connected');
+    }
     if (connection === 'close') {
-      const code = lastDisconnect?.error?.output?.statusCode;
-      logger.warn({ code }, 'WhatsApp connection closed');
+      const disconnectError = lastDisconnect?.error;
+      const code = disconnectError?.output?.statusCode;
+      logger.warn(
+        { code, errorType: disconnectError?.name },
+        'WhatsApp connection closed',
+      );
       if (code !== DisconnectReason.loggedOut) {
-        setTimeout(() => connect().catch((error) => logger.error(error)), 3000);
+        const delay = Math.min(3000 * (2 ** reconnectAttempts), 60000);
+        reconnectAttempts += 1;
+        logger.info({ delay }, 'Retrying WhatsApp connection');
+        setTimeout(() => connect().catch((error) => logger.error(error)), delay);
       } else {
         logger.error('WhatsApp session logged out; remove/relink the session manually');
       }
@@ -99,44 +218,128 @@ async function connect() {
       if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@newsletter')) continue;
       const isGroup = chatId.endsWith('@g.us');
       const text = extractText(message).trim();
-      if (!text) continue;
+      const stickerMessage = message.message.stickerMessage;
+      if (!text && !stickerMessage) continue;
 
-      const botJid = normalizedJid(socket.user?.id);
+      const botJids = new Set(
+        [socket.user?.id, socket.user?.lid, socket.user?.phoneNumber]
+          .map(normalizedJid)
+          .filter(Boolean),
+      );
       const context = message.message.extendedTextMessage?.contextInfo
         || message.message.imageMessage?.contextInfo
         || message.message.videoMessage?.contextInfo
+        || message.message.documentMessage?.contextInfo
+        || stickerMessage?.contextInfo
         || {};
       const mentions = (context.mentionedJid || []).map(normalizedJid);
-      const isMentioned = botJid !== '' && mentions.includes(botJid);
+      const isMentioned = mentions.some((jid) => botJids.has(jid));
       const quotedParticipant = normalizedJid(context.participant);
-      const isReplyToBot = Boolean(context.stanzaId && quotedParticipant === botJid);
+      const isReplyToBot = Boolean(context.stanzaId && botJids.has(quotedParticipant));
+      if (stickerMessage && isGroup && !isMentioned && !isReplyToBot) {
+        logger.info(
+          { messageId: message.key.id },
+          'Unaddressed group sticker skipped',
+        );
+        continue;
+      }
+
+      let stickerBase64;
+      if (stickerMessage) {
+        const announcedLength = Number(stickerMessage.fileLength);
+        if (Number.isFinite(announcedLength) && announcedLength > MAX_STICKER_BYTES) {
+          logger.info(
+            { messageId: message.key.id },
+            'Oversize sticker skipped',
+          );
+          continue;
+        }
+        try {
+          const downloaded = await downloadMediaMessage(
+            message,
+            'buffer',
+            {},
+            {
+              logger: mediaLogger,
+              reuploadRequest: socket.updateMediaMessage,
+            },
+          );
+          const stickerBuffer = Buffer.from(downloaded);
+          if (!stickerBuffer.length || stickerBuffer.length > MAX_STICKER_BYTES) {
+            logger.info(
+              { messageId: message.key.id },
+              'Sticker skipped after size check',
+            );
+            continue;
+          }
+          stickerBase64 = stickerBuffer.toString('base64');
+        } catch (error) {
+          logger.warn(
+            {
+              messageId: message.key.id,
+              errorType: error instanceof Error ? error.name : 'Error',
+            },
+            'Sticker download failed',
+          );
+          continue;
+        }
+      }
+
+      const senderIds = [
+        message.key.participant,
+        message.key.participantAlt,
+        message.key.remoteJid,
+        message.key.remoteJidAlt,
+      ]
+        .map(normalizedJid)
+        .filter(Boolean);
       const event = {
         message_id: message.key.id,
         chat_id: chatId,
         sender_id: message.key.participant || chatId,
+        sender_ids: [...new Set(senderIds)],
         sender_name: message.pushName || '',
         text,
         is_group: isGroup,
         is_mentioned: isMentioned,
         is_reply_to_bot: isReplyToBot,
+        mentioned_jids: mentions,
+        bot_jids: [...botJids],
+        quoted_participant: quotedParticipant,
+        quoted_message_id: context.stanzaId || '',
+        ...(stickerBase64
+          ? {
+              sticker_base64: stickerBase64,
+              sticker_mime_type: 'image/webp',
+              sticker_is_animated: Boolean(stickerMessage.isAnimated),
+            }
+          : {}),
       };
+      rememberMessageForQuote(message);
       try {
         await postInbound(event);
       } catch (error) {
-        logger.error({ error, messageId: event.message_id }, 'Could not deliver inbound message');
+        logger.error(
+          {
+            errorType: error instanceof Error ? error.name : 'Error',
+            messageId: event.message_id,
+          },
+          'Could not deliver inbound message',
+        );
       }
     }
   });
 }
 
 app.post('/send', async (request, response) => {
-  const token = request.get('X-Bridge-Token') || '';
-  const provided = Buffer.from(token);
-  const expected = Buffer.from(bridgeToken);
-  if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+  if (!isAuthorized(request)) {
     return response.status(401).json({ error: 'Invalid bridge token' });
   }
-  const { chat_id: chatId, text } = request.body || {};
+  const {
+    chat_id: chatId,
+    text,
+    reply_to_message_id: replyToMessageId,
+  } = request.body || {};
   if (typeof chatId !== 'string' || typeof text !== 'string' || !chatId || !text) {
     return response.status(400).json({ error: 'chat_id and text are required' });
   }
@@ -144,16 +347,79 @@ app.post('/send', async (request, response) => {
     return response.status(503).json({ error: 'WhatsApp is not connected' });
   }
   try {
-    await socket.sendMessage(chatId, { text });
+    const options = getQuoteOptions(
+      recentMessages,
+      replyToMessageId,
+      chatId,
+    );
+    await socket.sendMessage(
+      chatId,
+      { text },
+      options,
+    );
     return response.json({ status: 'sent' });
   } catch (error) {
-    logger.error({ error, chatId }, 'WhatsApp send failed');
+    logger.error(
+      { errorType: error instanceof Error ? error.name : 'Error' },
+      'WhatsApp send failed',
+    );
     return response.status(502).json({ error: 'WhatsApp send failed' });
+  } finally {
+    try {
+      await stopPresence(chatId);
+    } catch (error) {
+      logPresenceFailure(error, 'Could not stop typing after sending');
+    }
   }
 });
 
-app.listen(port, '127.0.0.1', () => logger.info({ port }, 'Bridge API listening'));
-connect().catch((error) => {
-  logger.error(error, 'Could not start WhatsApp connection');
-  process.exitCode = 1;
+app.post('/presence/start', async (request, response) => {
+  if (!isAuthorized(request)) {
+    return response.status(401).json({ error: 'Invalid bridge token' });
+  }
+  const { chat_id: chatId } = request.body || {};
+  if (typeof chatId !== 'string' || !chatId) {
+    return response.status(400).json({ error: 'chat_id is required' });
+  }
+  if (!socket?.user) {
+    return response.status(503).json({ error: 'WhatsApp is not connected' });
+  }
+  try {
+    await startPresence(chatId);
+    return response.json({ status: 'started' });
+  } catch (error) {
+    logPresenceFailure(error, 'Could not start typing presence');
+    return response.status(502).json({ error: 'Presence update failed' });
+  }
 });
+
+app.post('/presence/stop', async (request, response) => {
+  if (!isAuthorized(request)) {
+    return response.status(401).json({ error: 'Invalid bridge token' });
+  }
+  const { chat_id: chatId } = request.body || {};
+  if (typeof chatId !== 'string' || !chatId) {
+    return response.status(400).json({ error: 'chat_id is required' });
+  }
+  if (!socket?.user) {
+    return response.status(503).json({ error: 'WhatsApp is not connected' });
+  }
+  try {
+    await stopPresence(chatId, true);
+    return response.json({ status: 'stopped' });
+  } catch (error) {
+    logPresenceFailure(error, 'Could not stop typing presence');
+    return response.status(502).json({ error: 'Presence update failed' });
+  }
+});
+
+if (process.env.NODE_ENV !== 'test') {
+  app.listen(port, '127.0.0.1', () => logger.info({ port }, 'Bridge API listening'));
+  connect().catch((error) => {
+    logger.error(
+      { errorType: error instanceof Error ? error.name : 'Error' },
+      'Could not start WhatsApp connection',
+    );
+    process.exitCode = 1;
+  });
+}

@@ -26,7 +26,8 @@ app/
   policy.py       Smart reply rules
   gemini.py       Gemini generateContent client and Egyptian Arabic persona
   bridge.py       Python-to-Node message delivery
-  main.py         FastAPI health check and authenticated webhook
+  commands.py     Pure command parsing and owner-number matching
+  main.py         FastAPI health check, commands, and authenticated webhook
   models.py       Incoming event validation
 bridge/
   index.js        Baileys QR login, inbound relay, and outbound delivery
@@ -37,7 +38,7 @@ tests/
 ## Requirements and setup
 
 - Python 3.11+
-- Node.js 18+ (for built-in `fetch`)
+- Node.js 20+ (required by the current Baileys release)
 - A Gemini API key
 - A new/dedicated WhatsApp number, logged into WhatsApp on a phone
 
@@ -46,18 +47,40 @@ From the project directory in PowerShell:
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 Copy-Item .env.example .env
 ```
 
 Edit `.env`: set `GEMINI_API_KEY`, `WEBHOOK_TOKEN`, and `BRIDGE_TOKEN` to
-private values (use different random values for the two tokens). Do not commit
-`.env`. The same webhook and bridge tokens must be available to both processes.
+private values (use different random values for the two tokens), and set
+`OWNER_NUMBERS` to the owner's phone number in country-code format. Multiple
+owners can be comma-separated. Do not commit `.env`. The same webhook and
+bridge tokens must be available to both processes.
+Set `ALLOW_WHOAMI=true` temporarily to enable `/whoami` in private chats. It
+returns the sender's phone-number JID and LID JID when available; disable the
+flag again after collecting the identifiers. The command does not log them.
+`GEMINI_TIMEOUT_SECONDS` controls the Gemini response-read timeout and defaults
+to 60 seconds. `GEMINI_THINKING_BUDGET` is optional; a budget is rejected for
+Gemini 3.x and deprecated Gemini 2.5 aliases because Google documents
+`thinking_level` for those models or their routed replacements.
+`ENABLE_TYPING_INDICATOR` controls typing presence (default `true`).
+`QUOTE_REPLIES` accepts `groups`, `all` (default), or `off`; private-chat
+quotes in `all` mode are used only when there is newer activity or a gap in
+the conversation.
+To list models enabled for your Gemini API key, run this from the project root:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\list_models.py
+```
+
+Choose a printed model name for `GEMINI_MODEL` in `.env`, without a `models/`
+prefix. Restart the API after changing `.env`.
 
 Install the JavaScript connector:
 
 ```powershell
 Set-Location bridge
-npm.cmd install
+npm.cmd ci
 Set-Location ..
 ```
 
@@ -86,26 +109,125 @@ endpoint requires `X-Webhook-Token`, while the local send endpoint requires
 
 ## Behavior and memory
 
-- In private chats, it responds to questions, direct requests, explicit bot
-  addresses, and replies/mentions. Plain statements are stored but do not
-  trigger a response.
-- In groups, it responds only when WhatsApp identifies a bot mention or a reply
-  to the bot. It does not answer every group message.
+- In private chats, questions, direct requests, bot addresses, mentions, and
+  replies to the bot start a conversation window (`ACTIVE_CONVERSATION_MINUTES`,
+  default 10). Every non-empty message is answered while the window is active;
+  activity is read from SQLite so it survives restarts. Stop phrases such as
+  `اسكت`, `كفاية`, and `stop` close the window until the next explicit trigger.
+- In groups, it responds when the configured bot name appears in the message,
+  WhatsApp identifies a bot mention, or someone replies to the bot. Messages
+  directed at another member, configured short fillers, empty text, and
+  group messages that reach the configured reply limit are ignored. After a
+  reply, the triggering member stays active for `GROUP_FOLLOWUP_MINUTES`
+  (default 3), but follow-ups are
+  checked by an optional, fail-closed Gemini intent classifier
+  (`GROUP_AI_INTENT_CHECK`, default enabled). Group prompts include only that
+  member's messages and bot replies, capped at `GROUP_HISTORY_LIMIT` (default
+  6). Group reply rate limiting is off by default. Set `GROUP_MAX_REPLIES` to a
+  positive number to cap replies per `GROUP_WINDOW_MINUTES` sliding window;
+  `0` or an empty value disables the limit.
+  The bridge filters messages sent by the bot itself before forwarding inbound
+  events.
 - Conversation history is held in SQLite. Group JIDs and private-chat JIDs are
   queried independently; group history is never mixed with private history.
+- Slash commands are handled before reply policy/model generation. Non-owners
+  can use only `/help`; owner commands include `/model`, `/models`, `/usage`,
+  `/status`, `/intent`, `/pause`, and `/resume`. Current model, intent-check,
+  and pause settings persist in SQLite. Gemini usage rows store a one-way
+  truncated hash of each chat identifier rather than the identifier itself.
+  `/help` displays the full command list to everyone. Other known commands get
+  a rate-limited owner-only notice; unknown commands from non-owners are ignored.
+  Command responses are in English.
+- Sticker messages are downloaded only when a group mention/reply makes them
+  eligible, then capped at 300 KiB and sent as inline `image/webp` data. Only a
+  `[sticker]` placeholder is saved in conversation history. Gemini's image docs
+  list WebP support but do not specify animated-WebP frame handling, so animated
+  stickers are treated as image input and their animation is not guaranteed to
+  be interpreted.
 - The personality prompt asks Gemini to use natural Egyptian colloquial
   Arabic, understand humor/sarcasm in context, and stay consistent. LLM
   interpretation cannot guarantee perfect sarcasm detection.
-- If Gemini or WhatsApp delivery fails, the webhook reports an error and leaves
-  the inbound message retryable. The bridge logs delivery failures; monitor
-  logs and verify the link remains active.
+- The webhook stores each message and returns `accepted` before background
+  generation and delivery. A processing claim prevents concurrent webhook
+  retries from generating duplicate replies. A generation failure releases the
+  claim so a later retry can try again. After generation succeeds, the message
+  is marked processed before delivery to prevent duplicate sends; a delivery
+  failure is logged and is not automatically retried.
 
 ## Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m pytest
+node --test bridge/index.test.js
 ```
 
-Tests cover deterministic reply decisions, SQLite isolation/retry context, a
-mocked Gemini request, and the authenticated webhook. A live Gemini request
-and WhatsApp account link require credentials and are not exercised.
+Tests cover reply policy and stop phrases, active-window expiry, SQLite
+conversation isolation and activity queries, mocked Gemini requests, and
+authenticated webhook retries. A live Gemini request and WhatsApp account link
+require credentials and are not exercised.
+
+## Configuration
+
+All configuration is read from `.env`; copy `.env.example` first. Values below
+are placeholders only. For two independent long random tokens in PowerShell:
+
+```powershell
+[Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Maximum 256 }))
+```
+
+| Variable | Purpose | Example / default |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Gemini API credential | `your-gemini-api-key` |
+| `GEMINI_MODEL` | Gemini model name | `gemini-3.5-flash-lite` |
+| `GEMINI_TIMEOUT_SECONDS` | Gemini HTTP timeout | `60` |
+| `GEMINI_THINKING_BUDGET` | Optional model thinking budget | blank |
+| `BOT_NAME` | Name used to address the bot | `your-bot-name` |
+| `OWNER_NUMBERS` | Comma-separated owners in country-code format | `201234567890` |
+| `ALLOW_WHOAMI` | Temporarily allow `/whoami` | `false` |
+| `ENABLE_TYPING_INDICATOR` | Send typing presence while replying | `true` |
+| `QUOTE_REPLIES` | Quote mode: `groups`, `all`, or `off` | `all` |
+| `HISTORY_LIMIT` | Private conversation history length | `20` |
+| `MAX_RESPONSE_CHARS` | Maximum reply length | `1800` |
+| `ACTIVE_CONVERSATION_MINUTES` | Private-chat active window | `10` |
+| `GROUP_MAX_REPLIES` | Group rate-limit count; `0` disables it | `0` |
+| `GROUP_WINDOW_MINUTES` | Group rate-limit window | `10` |
+| `GROUP_FOLLOWUP_MINUTES` | Group follow-up window | `3` |
+| `GROUP_AI_INTENT_CHECK` | Use Gemini to check group follow-ups | `true` |
+| `GROUP_HISTORY_LIMIT` | Group history length | `6` |
+| `GROUP_IGNORED_FILLERS` | Comma-separated group filler words | `ok,okay` |
+| `HOST`, `PORT` | FastAPI bind address and port | `127.0.0.1`, `8000` |
+| `DATABASE_PATH` | Relative SQLite database path | `data/whatsapp_bot.db` |
+| `WEBHOOK_TOKEN` | Bridge-to-API token | generate a unique random value |
+| `BRIDGE_TOKEN` | API-to-bridge token | generate a different random value |
+| `API_URL`, `BRIDGE_URL`, `BRIDGE_PORT` | Local API/bridge addresses and port | localhost defaults |
+| `WHATSAPP_AUTH_DIR` | WhatsApp linked-session directory | `auth_state` |
+| `LOG_LEVEL` | Bridge log level | `info` |
+| `NODE_ENV` | Bridge runtime environment | `development` |
+
+## Security
+
+Never commit `.env`, `auth_state`, SQLite files, or credential/token JSON.
+They are ignored by Git. If any credential is leaked, rotate the Gemini API key,
+`WEBHOOK_TOKEN`, and `BRIDGE_TOKEN`; if WhatsApp session files were exposed,
+delete the exposed `auth_state` directory and link WhatsApp again.
+
+## Troubleshooting
+
+- If the bridge logs `WhatsApp connection closed` with code `405`, the local
+  bridge API is running, but WhatsApp is closing the Baileys connection. Check
+  that Node.js is 20 or newer and install the current Baileys dependency:
+
+  ```powershell
+  Set-Location bridge
+  npm.cmd install
+  npm.cmd list @whiskeysockets/baileys --depth=0
+  npm.cmd start
+  ```
+
+  Stop the old bridge with `Ctrl+C` before installing. The expected Baileys
+  version is 7.0.2 or newer within major version 7. The bridge logs the
+  disconnect reason to help diagnose any remaining failures. Do not share the
+  `auth_state` folder or its files when asking for help.
+- A previously linked session is reused and normally will not show a new QR.
+  Only remove `bridge/auth_state` if you intentionally want to unlink that
+  local session and pair again.

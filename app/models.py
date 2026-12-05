@@ -10,3 +10,11 @@ class IncomingMessage(BaseModel):
     is_mentioned: bool = False
     is_reply_to_bot: bool = False
     sender_name: str = Field(default="", max_length=256)
+    mentioned_jids: list[str] = Field(default_factory=list, max_length=100)
+    bot_jids: list[str] = Field(default_factory=list, max_length=10)
+    sender_ids: list[str] = Field(default_factory=list, max_length=10)
+    quoted_participant: str = Field(default="", max_length=512)
+    quoted_message_id: str = Field(default="", max_length=512)
+    sticker_base64: str | None = Field(default=None, max_length=409600)
+    sticker_mime_type: str = Field(default="image/webp", max_length=64)
+    sticker_is_animated: bool = False

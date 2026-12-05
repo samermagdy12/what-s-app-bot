@@ -13,5 +13,10 @@ dependencies = [
     "uvicorn[standard]>=0.32,<1",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8,<9",
+]
+
 [tool.setuptools.packages.find]
 include = ["app*"]
