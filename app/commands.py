@@ -15,6 +15,10 @@ HELP_TEXT = """Available commands (owner only, except /help):
 /memory - Show this chat's saved facts and summary length.
 /forget [fact number] - Clear this chat's memory or remove one fact.
 /remember <text> - Save a fact for this chat.
+/name <name> - Name the sender of the replied-to message.
+/name <phone_number> <name> - Save a contact by phone number.
+/contacts - List saved contacts with masked numbers.
+/forget <name> - Remove a saved contact.
 /mute [minutes] - Mute this chat.
 /unmute - Unmute this chat.
 /muted - List muted chats.
@@ -32,6 +36,8 @@ KNOWN_COMMANDS = frozenset(
         "autoreply",
         "intent",
         "memory",
+        "name",
+        "contacts",
         "forget",
         "remember",
         "mute",

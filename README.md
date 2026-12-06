@@ -158,15 +158,22 @@ endpoint requires `X-Webhook-Token`, while the local send endpoint requires
   Use `/memory`, `/remember <text>`, and `/forget [fact number]` in the relevant
   private chat or group to inspect or manage its memory; these commands are
   owner-only.
+- Owner-managed contacts are stored in SQLite and matched by the sender's phone
+  JID and LID. Reply to a person's message with `/name <name>`, or use
+  `/name <phone_number> <name>` to add them directly. Saved names label that
+  person's current and historical messages sent to Gemini. `/contacts` shows
+  only the last four phone-number digits, and `/forget <name>` removes a saved
+  contact. Contact names are sanitized and treated only as untrusted labels.
 - Slash commands are handled before reply policy/model generation. Non-owners
   can use only `/help`; owner commands include `/model`, `/models`, `/usage`,
-  `/status`, `/autoreply`, `/intent`, `/mute`, `/unmute`, `/muted`, `/pause`,
-  and `/resume`.
+  `/status`, `/autoreply`, `/intent`, `/name`, `/contacts`, `/forget`,
+  `/mute`, `/unmute`, `/muted`, `/pause`, and `/resume`.
   Current model, intent-check,
   and pause settings persist in SQLite. Gemini usage rows store a one-way
   truncated hash of each chat identifier rather than the identifier itself.
   `/help` displays the full command list to everyone. Other known commands get
   a rate-limited owner-only notice; unknown commands from non-owners are ignored.
+  Contact commands from non-owners are silently ignored.
   Command responses are in English.
 - Sticker messages are downloaded only when a group mention/reply makes them
   eligible, then capped at 300 KiB and sent as inline `image/webp` data. Only a

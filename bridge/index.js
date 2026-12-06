@@ -152,6 +152,26 @@ function normalizedJid(jid) {
   return jid?.replace(/:\d+@/, '@') || '';
 }
 
+export function getContactIdentityIds(identifiers) {
+  const normalized = [...new Set(identifiers.map(normalizedJid).filter(Boolean))]
+    .map((identifier) => identifier.toLowerCase());
+  return {
+    jid: normalized.find((identifier) => /@(s\.whatsapp\.net|c\.us)$/.test(identifier)) || '',
+    lid: normalized.find((identifier) => /@lid$/.test(identifier)) || '',
+  };
+}
+
+export function getQuotedContactIdentityIds(context, isGroup, chatId) {
+  if (!context.stanzaId) return { jid: '', lid: '' };
+  return getContactIdentityIds([
+    context.participant,
+    context.participantAlt,
+    ...(!isGroup
+      ? [context.remoteJid, context.remoteJidAlt, chatId]
+      : []),
+  ]);
+}
+
 async function postInbound(event) {
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
@@ -293,12 +313,20 @@ async function connect() {
       ]
         .map(normalizedJid)
         .filter(Boolean);
+      const senderContactIds = getContactIdentityIds(senderIds);
+      const quotedContactIds = getQuotedContactIdentityIds(
+        context,
+        isGroup,
+        chatId,
+      );
       const event = {
         message_id: message.key.id,
         chat_id: chatId,
         sender_id: message.key.participant || chatId,
         sender_ids: [...new Set(senderIds)],
         sender_name: message.pushName || '',
+        sender_jid: senderContactIds.jid,
+        sender_lid: senderContactIds.lid,
         text,
         is_group: isGroup,
         is_mentioned: isMentioned,
@@ -306,6 +334,8 @@ async function connect() {
         mentioned_jids: mentions,
         bot_jids: [...botJids],
         quoted_participant: quotedParticipant,
+        quoted_sender_jid: quotedContactIds.jid,
+        quoted_sender_lid: quotedContactIds.lid,
         quoted_message_id: context.stanzaId || '',
         ...(stickerBase64
           ? {

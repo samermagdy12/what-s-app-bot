@@ -26,6 +26,11 @@ from app.commands import (
     whoami_response,
 )
 from app.config import Settings, get_settings
+from app.contacts import (
+    normalize_phone_number,
+    sanitize_contact_name,
+    split_contact_identities,
+)
 from app.database import MessageStore
 from app.gemini import (
     GeminiClient,
@@ -231,6 +236,68 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         elif command_name == "help":
             response_text = HELP_TEXT
+        elif command_name == "name":
+            jid, lid = split_contact_identities(
+                [
+                    message.quoted_sender_jid,
+                    message.quoted_sender_lid,
+                    message.quoted_participant,
+                ]
+            )
+            if jid is not None or lid is not None:
+                name = " ".join(arguments)
+                if not name:
+                    response_text = "Usage: /name <name> in a reply."
+            elif len(arguments) >= 2:
+                number_and_name: tuple[str, str] | None = None
+                for split_index in range(1, len(arguments)):
+                    digits = normalize_phone_number(
+                        " ".join(arguments[:split_index])
+                    )
+                    contact_name = " ".join(arguments[split_index:]).strip()
+                    if digits is not None and contact_name:
+                        number_and_name = (digits, contact_name)
+                if number_and_name is None:
+                    response_text = "Enter a valid phone number."
+                else:
+                    jid = f"{number_and_name[0]}@s.whatsapp.net"
+                    name = number_and_name[1]
+            else:
+                response_text = (
+                    "Usage: /name <name> in a reply, or "
+                    "/name <phone_number> <name>."
+                )
+
+            if response_text is None:
+                try:
+                    safe_name = sanitize_contact_name(name)
+                except ValueError:
+                    response_text = "Invalid contact name."
+                else:
+                    try:
+                        await asyncio.to_thread(store.save_contact, jid, lid, safe_name)
+                    except (sqlite3.Error, ValueError):
+                        logger.exception("Could not save contact")
+                        response_text = "Could not save that contact."
+                    else:
+                        response_text = "Contact saved."
+        elif command_name == "contacts":
+            if arguments:
+                response_text = "Usage: /contacts."
+            else:
+                try:
+                    contacts = await asyncio.to_thread(store.list_contacts)
+                except sqlite3.Error:
+                    logger.exception("Could not list contacts")
+                    response_text = "Could not list contacts."
+                else:
+                    lines = ["Saved contacts:"]
+                    lines.extend(
+                        f"- {contact['name']} - "
+                        f"{'****' + contact['last_four'] if contact['last_four'] else 'number unavailable'}"
+                        for contact in contacts
+                    )
+                    response_text = "\n".join(lines) if contacts else "No saved contacts."
         elif command_name == "model":
             if not arguments:
                 response_text = f"Current model: {config.gemini_model}"
@@ -403,41 +470,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     lines.append(f"Earlier summary: {summary_words} words.")
                     response_text = "\n".join(lines)
         elif command_name == "forget":
-            chat_lock = memory_locks.setdefault(
-                store.hash_chat_ref(message.chat_id),
-                asyncio.Lock(),
-            )
-            if not arguments:
+            if arguments and not arguments[0].isdigit():
+                contact_name = " ".join(arguments).strip()
                 try:
-                    async with chat_lock:
-                        await asyncio.to_thread(
-                            store.clear_chat_memory,
-                            message.chat_id,
-                        )
+                    removed = await asyncio.to_thread(
+                        store.delete_contact,
+                        contact_name,
+                    )
                 except sqlite3.Error:
-                    logger.exception("Could not clear chat memory")
-                    response_text = "Could not clear this chat's memory."
-                else:
-                    response_text = "Memory cleared for this chat."
-            elif len(arguments) == 1 and arguments[0].isdigit():
-                try:
-                    async with chat_lock:
-                        removed = await asyncio.to_thread(
-                            store.delete_chat_fact_at,
-                            message.chat_id,
-                            int(arguments[0]),
-                        )
-                except sqlite3.Error:
-                    logger.exception("Could not remove chat fact")
-                    response_text = "Could not remove that fact."
+                    logger.exception("Could not remove contact")
+                    response_text = "Could not remove that contact."
                 else:
                     response_text = (
-                        f"Removed fact {arguments[0]}."
+                        "Contact removed."
                         if removed
-                        else "No fact found at that number."
+                        else "No contact found with that name."
                     )
+            elif not arguments or (
+                len(arguments) == 1 and arguments[0].isdigit()
+            ):
+                chat_lock = memory_locks.setdefault(
+                    store.hash_chat_ref(message.chat_id),
+                    asyncio.Lock(),
+                )
+                if not arguments:
+                    try:
+                        async with chat_lock:
+                            await asyncio.to_thread(
+                                store.clear_chat_memory,
+                                message.chat_id,
+                            )
+                    except sqlite3.Error:
+                        logger.exception("Could not clear chat memory")
+                        response_text = "Could not clear this chat's memory."
+                    else:
+                        response_text = "Memory cleared for this chat."
+                else:
+                    try:
+                        async with chat_lock:
+                            removed = await asyncio.to_thread(
+                                store.delete_chat_fact_at,
+                                message.chat_id,
+                                int(arguments[0]),
+                            )
+                    except sqlite3.Error:
+                        logger.exception("Could not remove chat fact")
+                        response_text = "Could not remove that fact."
+                    else:
+                        response_text = (
+                            f"Removed fact {arguments[0]}."
+                            if removed
+                            else "No fact found at that number."
+                        )
             else:
-                response_text = "Usage: /forget [fact number]."
+                response_text = (
+                    "Usage: /forget [fact number] or /forget <contact name>."
+                )
         elif command_name == "remember":
             fact = " ".join(arguments).strip()
             if not fact:
@@ -1110,6 +1198,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     message.is_group,
                 )
                 log_total_time(message.message_id, request_started_at)
+                return {"status": "ignored"}
+            is_contact_command = command.name in {"name", "contacts"} or (
+                command.name == "forget"
+                and bool(command.arguments)
+                and not command.arguments[0].isdigit()
+            )
+            if is_contact_command and not sender_is_owner:
                 return {"status": "ignored"}
             if command.name != "help" and command.name not in KNOWN_COMMANDS:
                 if not sender_is_owner:

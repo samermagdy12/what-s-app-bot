@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Iterator, TypedDict
 from uuid import uuid4
 
+from app.contacts import sanitize_contact_name, split_contact_identities
 from app.policy import is_stop_phrase
 
 
@@ -82,12 +83,19 @@ def _safe_chat_label(label: str, is_group: bool) -> str:
 
 def _history_content(row: sqlite3.Row, is_group: bool) -> str:
     content = _strip_owner_marker(str(row["content"]))
+    group_body: str | None = None
     if is_group and ": " in content:
         label, separator, body = content.partition(": ")
         if _safe_group_label(label) == "Member":
             content = f"Member{separator}{body}"
+        group_body = body
     if bool(row["is_owner"]):
         return f"[OWNER] {content}".strip()
+    contact_name = str(row["contact_name"] or "").strip()
+    if contact_name:
+        if is_group and group_body is not None:
+            content = group_body
+        return f"[{contact_name}] {content}".strip()
     return content
 
 
@@ -123,6 +131,8 @@ class MessageStore:
                     chat_id TEXT NOT NULL,
                     is_group INTEGER NOT NULL CHECK (is_group IN (0, 1)),
                     sender_id TEXT NOT NULL,
+                    sender_jid TEXT,
+                    sender_lid TEXT,
                     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
                     content TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -136,6 +146,9 @@ class MessageStore:
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(messages)").fetchall()
             }
+            identity_columns_missing = (
+                "sender_jid" not in columns or "sender_lid" not in columns
+            )
             if "processing" not in columns:
                 connection.execute(
                     "ALTER TABLE messages ADD COLUMN processing INTEGER NOT NULL DEFAULT 0 "
@@ -150,6 +163,31 @@ class MessageStore:
                     "ALTER TABLE messages ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0 "
                     "CHECK (is_owner IN (0, 1))"
                 )
+            if "sender_jid" not in columns:
+                connection.execute("ALTER TABLE messages ADD COLUMN sender_jid TEXT")
+            if "sender_lid" not in columns:
+                connection.execute("ALTER TABLE messages ADD COLUMN sender_lid TEXT")
+            if identity_columns_missing:
+                legacy_rows = connection.execute(
+                    """
+                    SELECT id, sender_id, sender_jid, sender_lid FROM messages
+                    WHERE sender_jid IS NULL OR sender_lid IS NULL
+                    """
+                ).fetchall()
+                for row in legacy_rows:
+                    sender_jid, sender_lid = split_contact_identities(
+                        [str(row["sender_id"])]
+                    )
+                    if sender_jid is not None or sender_lid is not None:
+                        connection.execute(
+                            """
+                            UPDATE messages
+                            SET sender_jid = COALESCE(sender_jid, ?),
+                                sender_lid = COALESCE(sender_lid, ?)
+                            WHERE id = ?
+                            """,
+                            (sender_jid, sender_lid, row["id"]),
+                        )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_chat "
                 "ON messages(chat_id, is_group, id)"
@@ -240,6 +278,25 @@ class MessageStore:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chat_facts_chat "
                 "ON chat_facts(chat_id, id)"
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS contacts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    jid TEXT,
+                    lid TEXT,
+                    name TEXT NOT NULL,
+                    added_at TIMESTAMP NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_jid "
+                "ON contacts(jid) WHERE jid IS NOT NULL"
+            )
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_lid "
+                "ON contacts(lid) WHERE lid IS NOT NULL"
             )
 
     @staticmethod
@@ -446,9 +503,107 @@ class MessageStore:
             "top_chats": top_chats,
         }
 
+    @staticmethod
+    def _upsert_contact(
+        connection: sqlite3.Connection,
+        jid: str | None,
+        lid: str | None,
+        name: str | None,
+    ) -> None:
+        rows = connection.execute(
+            """
+            SELECT id, jid, lid, name FROM contacts
+            WHERE (? IS NOT NULL AND jid = ?)
+                OR (? IS NOT NULL AND lid = ?)
+            """,
+            (jid, jid, lid, lid),
+        ).fetchall()
+        if not rows:
+            if name is not None:
+                connection.execute(
+                    """
+                    INSERT INTO contacts (jid, lid, name, added_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (jid, lid, name, datetime.now(timezone.utc).isoformat()),
+                )
+            return
+
+        primary = next(
+            (row for row in rows if jid is not None and row["jid"] == jid),
+            rows[0],
+        )
+        duplicate_ids = [
+            int(row["id"]) for row in rows if row["id"] != primary["id"]
+        ]
+        if duplicate_ids:
+            placeholders = ",".join("?" for _ in duplicate_ids)
+            connection.execute(
+                f"DELETE FROM contacts WHERE id IN ({placeholders})",
+                duplicate_ids,
+            )
+        connection.execute(
+            """
+            UPDATE contacts
+            SET jid = ?, lid = ?, name = ?
+            WHERE id = ?
+            """,
+            (
+                jid or primary["jid"],
+                lid or primary["lid"],
+                name or primary["name"],
+                primary["id"],
+            ),
+        )
+
+    def save_contact(self, jid: str | None, lid: str | None, name: str) -> None:
+        normalized_jid, normalized_lid = split_contact_identities(
+            [value for value in (jid, lid) if value]
+        )
+        if normalized_jid is None and normalized_lid is None:
+            raise ValueError("A valid contact identity is required")
+        safe_name = sanitize_contact_name(name)
+        with self._connect() as connection:
+            self._upsert_contact(connection, normalized_jid, normalized_lid, safe_name)
+
+    def list_contacts(self) -> list[dict[str, str]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT name, jid FROM contacts ORDER BY name COLLATE NOCASE, id"
+            ).fetchall()
+        contacts: list[dict[str, str]] = []
+        for row in rows:
+            jid = str(row["jid"] or "")
+            digits = re.sub(r"\D", "", jid.partition("@")[0])
+            contacts.append(
+                {
+                    "name": str(row["name"]),
+                    "last_four": digits[-4:] if digits else "",
+                }
+            )
+        return contacts
+
+    def delete_contact(self, name: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM contacts WHERE name = ? COLLATE NOCASE",
+                (name.strip(),),
+            )
+            return cursor.rowcount > 0
+
     def save_incoming(self, message: dict[str, object]) -> bool:
         """Insert an inbound event once; False means it was already recorded."""
         with self._connect() as connection:
+            sender_identifiers = [
+                str(message.get("sender_jid") or ""),
+                str(message.get("sender_lid") or ""),
+                str(message.get("sender_id") or ""),
+            ]
+            sender_ids = message.get("sender_ids")
+            if isinstance(sender_ids, (list, tuple)):
+                sender_identifiers.extend(str(sender_id) for sender_id in sender_ids)
+            sender_jid, sender_lid = split_contact_identities(sender_identifiers)
+            self._upsert_contact(connection, sender_jid, sender_lid, None)
             text = _strip_owner_marker(str(message["text"]))
             if bool(message["is_group"]):
                 label = _safe_group_label(str(message.get("sender_name") or ""))
@@ -456,15 +611,17 @@ class MessageStore:
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO messages
-                    (message_id, chat_id, is_group, sender_id, role, content,
-                    created_at, processed, is_owner)
-                VALUES (?, ?, ?, ?, 'user', ?, ?, 0, ?)
+                    (message_id, chat_id, is_group, sender_id, sender_jid, sender_lid,
+                    role, content, created_at, processed, is_owner)
+                VALUES (?, ?, ?, ?, ?, ?, 'user', ?, ?, 0, ?)
                 """,
                 (
                     message["message_id"],
                     message["chat_id"],
                     int(bool(message["is_group"])),
                     message["sender_id"],
+                    sender_jid,
+                    sender_lid,
                     text,
                     datetime.now(timezone.utc).isoformat(),
                     int(bool(message.get("is_owner", False))),
@@ -896,7 +1053,14 @@ class MessageStore:
         pending_message_id: str | None = None,
     ) -> list[dict[str, str]]:
         query = """
-            SELECT role, content, is_owner FROM messages
+            SELECT role, content, is_owner,
+                (
+                    SELECT name FROM contacts
+                    WHERE contacts.jid = messages.sender_jid
+                        OR contacts.lid = messages.sender_lid
+                    LIMIT 1
+                ) AS contact_name
+            FROM messages
             WHERE chat_id = ? AND is_group = ?
                 AND (processed = 1 OR message_id = ?)
             ORDER BY id DESC
@@ -931,7 +1095,14 @@ class MessageStore:
         pending_message_id: str | None = None,
     ) -> list[dict[str, str]]:
         query = """
-            SELECT role, content, is_owner FROM messages
+            SELECT role, content, is_owner,
+                (
+                    SELECT name FROM contacts
+                    WHERE contacts.jid = messages.sender_jid
+                        OR contacts.lid = messages.sender_lid
+                    LIMIT 1
+                ) AS contact_name
+            FROM messages
             WHERE chat_id = ? AND is_group = 1
                 AND (
                     (role = 'user' AND sender_id = ?)
@@ -974,6 +1145,12 @@ class MessageStore:
     ) -> list[dict[str, object]]:
         query = """
             SELECT id, message_id, role, content, is_owner, sender_id,
+                (
+                    SELECT name FROM contacts
+                    WHERE contacts.jid = messages.sender_jid
+                        OR contacts.lid = messages.sender_lid
+                    LIMIT 1
+                ) AS contact_name,
                 reply_to_sender_id, created_at
             FROM messages
             WHERE chat_id = ? AND is_group = ?
