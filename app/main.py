@@ -27,6 +27,7 @@ from app.commands import (
 )
 from app.config import Settings, get_settings
 from app.contacts import (
+    normalize_contact_username,
     normalize_phone_number,
     sanitize_contact_name,
     split_contact_identities,
@@ -237,14 +238,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         elif command_name == "help":
             response_text = HELP_TEXT
         elif command_name == "name":
+            quoted = message.quoted
             jid, lid = split_contact_identities(
                 [
+                    quoted.sender_jid if quoted else "",
+                    quoted.sender_lid if quoted else "",
                     message.quoted_sender_jid,
                     message.quoted_sender_lid,
                     message.quoted_participant,
                 ]
             )
-            if jid is not None or lid is not None:
+            username = normalize_contact_username(
+                quoted.username if quoted else None
+            )
+            if jid is not None or lid is not None or username is not None:
                 name = " ".join(arguments)
                 if not name:
                     response_text = "Usage: /name <name> in a reply."
@@ -275,7 +282,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     response_text = "Invalid contact name."
                 else:
                     try:
-                        await asyncio.to_thread(store.save_contact, jid, lid, safe_name)
+                        await asyncio.to_thread(
+                            store.save_contact,
+                            jid,
+                            lid,
+                            safe_name,
+                            username,
+                        )
                     except (sqlite3.Error, ValueError):
                         logger.exception("Could not save contact")
                         response_text = "Could not save that contact."
@@ -1178,6 +1191,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         normalized_sender_ids = {_normalize_jid(jid) for jid in sender_ids if jid}
         sender_is_bot = bool(normalized_sender_ids & bot_jids)
         sender_is_owner = is_owner(sender_ids, config.owner_numbers)
+        quoted_sender_ids = [
+            message.quoted_sender_jid,
+            message.quoted_sender_lid,
+            message.quoted_participant,
+        ]
+        if message.quoted is not None:
+            quoted_sender_ids.extend(
+                [
+                    message.quoted.sender_jid or "",
+                    message.quoted.sender_lid or "",
+                    message.quoted.username or "",
+                ]
+            )
+        normalized_quoted_sender_ids = {
+            _normalize_jid(jid) for jid in quoted_sender_ids if jid
+        }
+        quoted_sender_is_bot = bool(normalized_quoted_sender_ids & bot_jids)
+        quoted_sender_is_owner = is_owner(
+            quoted_sender_ids,
+            config.owner_numbers,
+        )
         if sender_is_bot:
             logger.info(
                 "Reply decision=IGNORE reason=bot_sender decision_time_seconds=%.3f "
@@ -1227,11 +1261,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             mentions_other_user = any(jid not in bot_jids for jid in mentioned_jids)
         else:
             mentions_other_user = bool(mentioned_jids) and not message.is_mentioned
-        quoted_participant = _normalize_jid(message.quoted_participant)
-        is_reply_to_bot = message.is_reply_to_bot or (
-            bool(quoted_participant) and quoted_participant in bot_jids
+        is_reply_to_bot = message.is_reply_to_bot or quoted_sender_is_bot
+        has_quoted_message = (
+            message.quoted is not None or bool(message.quoted_message_id)
         )
-        replies_to_other_user = bool(message.quoted_message_id) and not is_reply_to_bot
+        replies_to_other_user = has_quoted_message and not is_reply_to_bot
 
         if sender_is_owner and is_stop_phrase(message.text):
             minutes = (
@@ -1305,6 +1339,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload = message.model_dump()
         payload["text"] = history_text
         payload["is_owner"] = sender_is_owner
+        payload["quoted_is_bot"] = quoted_sender_is_bot
+        payload["quoted_is_owner"] = quoted_sender_is_owner
         inserted = store.save_incoming(payload)
         if not inserted and store.is_processed(message.message_id):
             logger.info(

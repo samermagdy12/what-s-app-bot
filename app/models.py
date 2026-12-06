@@ -1,4 +1,23 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+
+class QuotedMessage(BaseModel):
+    stanza_id: str = Field(default="", max_length=512)
+    sender_jid: str | None = Field(default=None, max_length=512)
+    sender_lid: str | None = Field(default=None, max_length=512)
+    username: str | None = Field(default=None, max_length=128)
+    text: str | None = Field(default=None, max_length=1000)
+    media_type: Literal[
+        "text",
+        "image",
+        "video",
+        "audio",
+        "sticker",
+        "document",
+        "other",
+    ] = "other"
 
 
 class IncomingMessage(BaseModel):
@@ -19,6 +38,7 @@ class IncomingMessage(BaseModel):
     quoted_sender_jid: str = Field(default="", max_length=512)
     quoted_sender_lid: str = Field(default="", max_length=512)
     quoted_message_id: str = Field(default="", max_length=512)
+    quoted: QuotedMessage | None = None
     sticker_base64: str | None = Field(default=None, max_length=409600)
     sticker_mime_type: str = Field(default="image/webp", max_length=64)
     sticker_is_animated: bool = False

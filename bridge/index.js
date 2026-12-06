@@ -139,13 +139,7 @@ async function startPresence(chatId) {
 }
 
 function extractText(message) {
-  const content = message.message || {};
-  return content.conversation
-    || content.extendedTextMessage?.text
-    || content.imageMessage?.caption
-    || content.videoMessage?.caption
-    || content.documentMessage?.caption
-    || '';
+  return getText(unwrapMessageContent(message?.message || message));
 }
 
 function normalizedJid(jid) {
@@ -162,7 +156,7 @@ export function getContactIdentityIds(identifiers) {
 }
 
 export function getQuotedContactIdentityIds(context, isGroup, chatId) {
-  if (!context.stanzaId) return { jid: '', lid: '' };
+  if (!context.stanzaId && !context.quotedMessage) return { jid: '', lid: '' };
   return getContactIdentityIds([
     context.participant,
     context.participantAlt,
@@ -170,6 +164,105 @@ export function getQuotedContactIdentityIds(context, isGroup, chatId) {
       ? [context.remoteJid, context.remoteJidAlt, chatId]
       : []),
   ]);
+}
+
+export function unwrapMessageContent(content) {
+  let current = content || {};
+  for (let depth = 0; depth < 10; depth += 1) {
+    const wrapped = current.ephemeralMessage?.message
+      || current.viewOnceMessage?.message
+      || current.viewOnceMessageV2?.message
+      || current.viewOnceMessageV2Extension?.message
+      || current.documentWithCaptionMessage?.message;
+    if (!wrapped) return current;
+    current = wrapped;
+  }
+  return current;
+}
+
+function getContextInfo(content) {
+  const messageContent = unwrapMessageContent(content);
+  const containers = [
+    messageContent.extendedTextMessage,
+    messageContent.imageMessage,
+    messageContent.videoMessage,
+    messageContent.documentMessage,
+    messageContent.audioMessage,
+    messageContent.stickerMessage,
+  ];
+  return containers.find((container) => container?.contextInfo)?.contextInfo || {};
+}
+
+function getText(content) {
+  return content.conversation
+    || content.extendedTextMessage?.text
+    || content.imageMessage?.caption
+    || content.videoMessage?.caption
+    || content.documentMessage?.caption
+    || '';
+}
+
+function quotedContentDetails(content) {
+  const messageContent = unwrapMessageContent(content);
+  let mediaType = 'other';
+  if (messageContent.imageMessage) mediaType = 'image';
+  else if (messageContent.videoMessage) mediaType = 'video';
+  else if (messageContent.audioMessage) mediaType = 'audio';
+  else if (messageContent.stickerMessage) mediaType = 'sticker';
+  else if (messageContent.documentMessage) mediaType = 'document';
+  else if (messageContent.conversation || messageContent.extendedTextMessage?.text) {
+    mediaType = 'text';
+  }
+  const text = getText(messageContent);
+  return {
+    text: typeof text === 'string' && text.length > 0
+      ? text.slice(0, 1000)
+      : null,
+    media_type: mediaType,
+  };
+}
+
+export function extractQuotedMessage(message, cachedQuote = null, botIdentifiers = []) {
+  const content = unwrapMessageContent(message?.message || message);
+  const context = getContextInfo(content);
+  const quotedContent = context.quotedMessage;
+  if (!quotedContent) return null;
+
+  let identities = getQuotedContactIdentityIds(
+    context,
+    Boolean(message?.key?.remoteJid?.endsWith('@g.us')),
+    message?.key?.remoteJid || '',
+  );
+  const cachedMessage = cachedQuote?.message;
+  if (
+    cachedMessage?.key
+    && cachedQuote.chatId === message?.key?.remoteJid
+    && cachedQuote.expiresAt > Date.now()
+  ) {
+    identities = cachedMessage.key.fromMe
+      ? getContactIdentityIds(botIdentifiers)
+      : getContactIdentityIds([
+        cachedMessage.key.participant,
+        cachedMessage.key.participantAlt,
+        cachedMessage.key.remoteJid,
+        cachedMessage.key.remoteJidAlt,
+      ].filter(Boolean));
+  }
+  const details = quotedContentDetails(quotedContent);
+  const username = [
+    context.username,
+    context.quotedUsername,
+    quotedContent.username,
+    quotedContent.pushName,
+    cachedMessage?.pushName,
+  ].find((value) => typeof value === 'string' && value.trim());
+  return {
+    stanza_id: context.stanzaId || '',
+    ...(identities.jid ? { sender_jid: identities.jid } : {}),
+    ...(identities.lid ? { sender_lid: identities.lid } : {}),
+    ...(username ? { username: username.trim().slice(0, 128) } : {}),
+    ...details,
+  };
 }
 
 async function postInbound(event) {
@@ -237,21 +330,25 @@ async function connect() {
       const chatId = message.key.remoteJid;
       if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@newsletter')) continue;
       const isGroup = chatId.endsWith('@g.us');
-      const text = extractText(message).trim();
-      const stickerMessage = message.message.stickerMessage;
-      if (!text && !stickerMessage) continue;
-
+      const messageContent = unwrapMessageContent(message.message);
+      const text = extractText(messageContent).trim();
+      const stickerMessage = messageContent.stickerMessage;
+      const context = getContextInfo(messageContent);
       const botJids = new Set(
         [socket.user?.id, socket.user?.lid, socket.user?.phoneNumber]
           .map(normalizedJid)
           .filter(Boolean),
       );
-      const context = message.message.extendedTextMessage?.contextInfo
-        || message.message.imageMessage?.contextInfo
-        || message.message.videoMessage?.contextInfo
-        || message.message.documentMessage?.contextInfo
-        || stickerMessage?.contextInfo
-        || {};
+      const cachedQuote = context.stanzaId
+        ? recentMessages.get(context.stanzaId)
+        : null;
+      const quoted = extractQuotedMessage(
+        message,
+        cachedQuote,
+        [...botJids],
+      );
+      if (!text && !stickerMessage && !quoted) continue;
+
       const mentions = (context.mentionedJid || []).map(normalizedJid);
       const isMentioned = mentions.some((jid) => botJids.has(jid));
       const quotedParticipant = normalizedJid(context.participant);
@@ -337,6 +434,7 @@ async function connect() {
         quoted_sender_jid: quotedContactIds.jid,
         quoted_sender_lid: quotedContactIds.lid,
         quoted_message_id: context.stanzaId || '',
+        ...(quoted ? { quoted } : {}),
         ...(stickerBase64
           ? {
               sticker_base64: stickerBase64,
@@ -382,11 +480,12 @@ app.post('/send', async (request, response) => {
       replyToMessageId,
       chatId,
     );
-    await socket.sendMessage(
+    const sentMessage = await socket.sendMessage(
       chatId,
       { text },
       options,
     );
+    if (sentMessage?.key?.id) rememberMessageForQuote(sentMessage);
     return response.json({ status: 'sent' });
   } catch (error) {
     logger.error(

@@ -1,13 +1,18 @@
 import hashlib
 import re
 import sqlite3
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, TypedDict
 from uuid import uuid4
 
-from app.contacts import sanitize_contact_name, split_contact_identities
+from app.contacts import (
+    normalize_contact_username,
+    sanitize_contact_name,
+    split_contact_identities,
+)
 from app.policy import is_stop_phrase
 
 
@@ -81,14 +86,74 @@ def _safe_chat_label(label: str, is_group: bool) -> str:
     return value[:64]
 
 
+def _quoted_reply_prefix(row: sqlite3.Row) -> str | None:
+    media_type = row["quoted_media_type"]
+    if not media_type:
+        return None
+
+    if bool(row["quoted_is_bot"]):
+        sender_name = "Gumbliyas"
+    elif bool(row["quoted_is_owner"]):
+        sender_name = "OWNER"
+    else:
+        sender_name = str(row["quoted_contact_name"] or "unknown")
+
+    quoted_text = row["quoted_text"]
+    if quoted_text is not None:
+        safe_text = "".join(
+            character
+            for character in str(quoted_text)
+            if not unicodedata.category(character).startswith("C")
+        )[:1000].replace('"', '\\"')
+        if safe_text.strip():
+            return f'[Replying to {sender_name}: "{safe_text}"]'
+
+    allowed_media_types = {
+        "text",
+        "image",
+        "video",
+        "audio",
+        "sticker",
+        "document",
+        "other",
+    }
+    if media_type not in allowed_media_types:
+        media_type = "other"
+    return (
+        f"[Replying to {sender_name}: "
+        f"a {media_type} message with no text]"
+    )
+
+
 def _history_content(row: sqlite3.Row, is_group: bool) -> str:
     content = _strip_owner_marker(str(row["content"]))
     group_body: str | None = None
+    group_label: str | None = None
     if is_group and ": " in content:
         label, separator, body = content.partition(": ")
-        if _safe_group_label(label) == "Member":
+        group_label = _safe_group_label(label)
+        if group_label == "Member":
             content = f"Member{separator}{body}"
         group_body = body
+    quoted_prefix = _quoted_reply_prefix(row)
+    if quoted_prefix is not None:
+        is_owner = bool(row["is_owner"])
+        contact_name = str(row["contact_name"] or "").strip()
+        if is_group and group_label is not None and group_body is not None:
+            if is_owner:
+                speaker_label = "[OWNER]"
+            elif contact_name:
+                speaker_label = f"[{contact_name}]"
+            else:
+                speaker_label = f"{group_label}:"
+            return f"{speaker_label} {quoted_prefix}\n{group_body}".strip()
+        speaker_label = (
+            "[OWNER]"
+            if is_owner
+            else f"[{contact_name}]" if contact_name else ""
+        )
+        content = f"{speaker_label} {quoted_prefix}\n{content}".strip()
+        return content
     if bool(row["is_owner"]):
         return f"[OWNER] {content}".strip()
     contact_name = str(row["contact_name"] or "").strip()
@@ -138,7 +203,17 @@ class MessageStore:
                     created_at TEXT NOT NULL,
                     processed INTEGER NOT NULL DEFAULT 1 CHECK (processed IN (0, 1)),
                     processing INTEGER NOT NULL DEFAULT 0 CHECK (processing IN (0, 1)),
-                    is_owner INTEGER NOT NULL DEFAULT 0 CHECK (is_owner IN (0, 1))
+                    is_owner INTEGER NOT NULL DEFAULT 0 CHECK (is_owner IN (0, 1)),
+                    quoted_stanza_id TEXT,
+                    quoted_sender_jid TEXT,
+                    quoted_sender_lid TEXT,
+                    quoted_username TEXT,
+                    quoted_text TEXT,
+                    quoted_media_type TEXT,
+                    quoted_is_bot INTEGER NOT NULL DEFAULT 0
+                        CHECK (quoted_is_bot IN (0, 1)),
+                    quoted_is_owner INTEGER NOT NULL DEFAULT 0
+                        CHECK (quoted_is_owner IN (0, 1))
                 )
                 """
             )
@@ -167,6 +242,25 @@ class MessageStore:
                 connection.execute("ALTER TABLE messages ADD COLUMN sender_jid TEXT")
             if "sender_lid" not in columns:
                 connection.execute("ALTER TABLE messages ADD COLUMN sender_lid TEXT")
+            quoted_columns = {
+                "quoted_stanza_id": "TEXT",
+                "quoted_sender_jid": "TEXT",
+                "quoted_sender_lid": "TEXT",
+                "quoted_username": "TEXT",
+                "quoted_text": "TEXT",
+                "quoted_media_type": "TEXT",
+                "quoted_is_bot": (
+                    "INTEGER NOT NULL DEFAULT 0 CHECK (quoted_is_bot IN (0, 1))"
+                ),
+                "quoted_is_owner": (
+                    "INTEGER NOT NULL DEFAULT 0 CHECK (quoted_is_owner IN (0, 1))"
+                ),
+            }
+            for column, definition in quoted_columns.items():
+                if column not in columns:
+                    connection.execute(
+                        f"ALTER TABLE messages ADD COLUMN {column} {definition}"
+                    )
             if identity_columns_missing:
                 legacy_rows = connection.execute(
                     """
@@ -285,11 +379,18 @@ class MessageStore:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     jid TEXT,
                     lid TEXT,
+                    username TEXT,
                     name TEXT NOT NULL,
                     added_at TIMESTAMP NOT NULL
                 )
                 """
             )
+            contact_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(contacts)").fetchall()
+            }
+            if "username" not in contact_columns:
+                connection.execute("ALTER TABLE contacts ADD COLUMN username TEXT")
             connection.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_jid "
                 "ON contacts(jid) WHERE jid IS NOT NULL"
@@ -297,6 +398,10 @@ class MessageStore:
             connection.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_lid "
                 "ON contacts(lid) WHERE lid IS NOT NULL"
+            )
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_username "
+                "ON contacts(username) WHERE username IS NOT NULL"
             )
 
     @staticmethod
@@ -508,30 +613,49 @@ class MessageStore:
         connection: sqlite3.Connection,
         jid: str | None,
         lid: str | None,
+        username: str | None,
         name: str | None,
     ) -> None:
         rows = connection.execute(
             """
-            SELECT id, jid, lid, name FROM contacts
+            SELECT id, jid, lid, username, name FROM contacts
             WHERE (? IS NOT NULL AND jid = ?)
                 OR (? IS NOT NULL AND lid = ?)
+                OR (? IS NOT NULL AND username = ?)
             """,
-            (jid, jid, lid, lid),
+            (jid, jid, lid, lid, username, username),
         ).fetchall()
         if not rows:
             if name is not None:
                 connection.execute(
                     """
-                    INSERT INTO contacts (jid, lid, name, added_at)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO contacts (jid, lid, username, name, added_at)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
-                    (jid, lid, name, datetime.now(timezone.utc).isoformat()),
+                    (
+                        jid,
+                        lid,
+                        username,
+                        name,
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
                 )
             return
 
         primary = next(
             (row for row in rows if jid is not None and row["jid"] == jid),
-            rows[0],
+            next(
+                (row for row in rows if lid is not None and row["lid"] == lid),
+                next(
+                    (
+                        row
+                        for row in rows
+                        if username is not None
+                        and row["username"] == username
+                    ),
+                    rows[0],
+                ),
+            ),
         )
         duplicate_ids = [
             int(row["id"]) for row in rows if row["id"] != primary["id"]
@@ -545,26 +669,44 @@ class MessageStore:
         connection.execute(
             """
             UPDATE contacts
-            SET jid = ?, lid = ?, name = ?
+            SET jid = ?, lid = ?, username = ?, name = ?
             WHERE id = ?
             """,
             (
                 jid or primary["jid"],
                 lid or primary["lid"],
+                username or primary["username"],
                 name or primary["name"],
                 primary["id"],
             ),
         )
 
-    def save_contact(self, jid: str | None, lid: str | None, name: str) -> None:
+    def save_contact(
+        self,
+        jid: str | None,
+        lid: str | None,
+        name: str,
+        username: str | None = None,
+    ) -> None:
         normalized_jid, normalized_lid = split_contact_identities(
             [value for value in (jid, lid) if value]
         )
-        if normalized_jid is None and normalized_lid is None:
+        normalized_username = normalize_contact_username(username)
+        if (
+            normalized_jid is None
+            and normalized_lid is None
+            and normalized_username is None
+        ):
             raise ValueError("A valid contact identity is required")
         safe_name = sanitize_contact_name(name)
         with self._connect() as connection:
-            self._upsert_contact(connection, normalized_jid, normalized_lid, safe_name)
+            self._upsert_contact(
+                connection,
+                normalized_jid,
+                normalized_lid,
+                normalized_username,
+                safe_name,
+            )
 
     def list_contacts(self) -> list[dict[str, str]]:
         with self._connect() as connection:
@@ -603,17 +745,52 @@ class MessageStore:
             if isinstance(sender_ids, (list, tuple)):
                 sender_identifiers.extend(str(sender_id) for sender_id in sender_ids)
             sender_jid, sender_lid = split_contact_identities(sender_identifiers)
-            self._upsert_contact(connection, sender_jid, sender_lid, None)
+            self._upsert_contact(connection, sender_jid, sender_lid, None, None)
             text = _strip_owner_marker(str(message["text"]))
             if bool(message["is_group"]):
                 label = _safe_group_label(str(message.get("sender_name") or ""))
                 text = f"{label}: {text}"
+            quoted = message.get("quoted")
+            quoted_data = quoted if isinstance(quoted, dict) else {}
+            quoted_jid, quoted_lid = split_contact_identities(
+                [
+                    str(quoted_data.get("sender_jid") or ""),
+                    str(quoted_data.get("sender_lid") or ""),
+                ]
+            )
+            quoted_username = normalize_contact_username(
+                str(quoted_data.get("username") or "")
+            )
+            quoted_text_value = quoted_data.get("text")
+            quoted_text = (
+                str(quoted_text_value)[:1000]
+                if quoted_text_value is not None
+                else None
+            )
+            media_type_value = quoted_data.get("media_type")
+            allowed_media_types = {
+                "text",
+                "image",
+                "video",
+                "audio",
+                "sticker",
+                "document",
+                "other",
+            }
+            quoted_media_type = (
+                str(media_type_value)
+                if media_type_value in allowed_media_types
+                else "other" if quoted_data else None
+            )
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO messages
                     (message_id, chat_id, is_group, sender_id, sender_jid, sender_lid,
-                    role, content, created_at, processed, is_owner)
-                VALUES (?, ?, ?, ?, ?, ?, 'user', ?, ?, 0, ?)
+                    role, content, created_at, processed, is_owner,
+                    quoted_stanza_id, quoted_sender_jid, quoted_sender_lid,
+                    quoted_username, quoted_text, quoted_media_type,
+                    quoted_is_bot, quoted_is_owner)
+                VALUES (?, ?, ?, ?, ?, ?, 'user', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     message["message_id"],
@@ -625,6 +802,14 @@ class MessageStore:
                     text,
                     datetime.now(timezone.utc).isoformat(),
                     int(bool(message.get("is_owner", False))),
+                    str(quoted_data.get("stanza_id") or "") or None,
+                    quoted_jid,
+                    quoted_lid,
+                    quoted_username,
+                    quoted_text,
+                    quoted_media_type,
+                    int(bool(message.get("quoted_is_bot", False))),
+                    int(bool(message.get("quoted_is_owner", False))),
                 ),
             )
             return cursor.rowcount == 1
@@ -1053,13 +1238,21 @@ class MessageStore:
         pending_message_id: str | None = None,
     ) -> list[dict[str, str]]:
         query = """
-            SELECT role, content, is_owner,
+            SELECT role, content, is_owner, quoted_text, quoted_media_type,
+                quoted_is_bot, quoted_is_owner,
                 (
                     SELECT name FROM contacts
                     WHERE contacts.jid = messages.sender_jid
                         OR contacts.lid = messages.sender_lid
                     LIMIT 1
-                ) AS contact_name
+                ) AS contact_name,
+                (
+                    SELECT name FROM contacts
+                    WHERE contacts.jid = messages.quoted_sender_jid
+                        OR contacts.lid = messages.quoted_sender_lid
+                        OR contacts.username = messages.quoted_username
+                    LIMIT 1
+                ) AS quoted_contact_name
             FROM messages
             WHERE chat_id = ? AND is_group = ?
                 AND (processed = 1 OR message_id = ?)
@@ -1095,13 +1288,21 @@ class MessageStore:
         pending_message_id: str | None = None,
     ) -> list[dict[str, str]]:
         query = """
-            SELECT role, content, is_owner,
+            SELECT role, content, is_owner, quoted_text, quoted_media_type,
+                quoted_is_bot, quoted_is_owner,
                 (
                     SELECT name FROM contacts
                     WHERE contacts.jid = messages.sender_jid
                         OR contacts.lid = messages.sender_lid
                     LIMIT 1
-                ) AS contact_name
+                ) AS contact_name,
+                (
+                    SELECT name FROM contacts
+                    WHERE contacts.jid = messages.quoted_sender_jid
+                        OR contacts.lid = messages.quoted_sender_lid
+                        OR contacts.username = messages.quoted_username
+                    LIMIT 1
+                ) AS quoted_contact_name
             FROM messages
             WHERE chat_id = ? AND is_group = 1
                 AND (
@@ -1145,12 +1346,20 @@ class MessageStore:
     ) -> list[dict[str, object]]:
         query = """
             SELECT id, message_id, role, content, is_owner, sender_id,
+                quoted_text, quoted_media_type, quoted_is_bot, quoted_is_owner,
                 (
                     SELECT name FROM contacts
                     WHERE contacts.jid = messages.sender_jid
                         OR contacts.lid = messages.sender_lid
                     LIMIT 1
                 ) AS contact_name,
+                (
+                    SELECT name FROM contacts
+                    WHERE contacts.jid = messages.quoted_sender_jid
+                        OR contacts.lid = messages.quoted_sender_lid
+                        OR contacts.username = messages.quoted_username
+                    LIMIT 1
+                ) AS quoted_contact_name,
                 reply_to_sender_id, created_at
             FROM messages
             WHERE chat_id = ? AND is_group = ?

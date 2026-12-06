@@ -59,6 +59,17 @@ def normalize_contact_identity(identifier: str) -> tuple[str, str] | None:
     return None
 
 
+def normalize_contact_username(username: str | None) -> str | None:
+    if not username:
+        return None
+    normalized = "".join(
+        character
+        for character in username
+        if not unicodedata.category(character).startswith("C")
+    ).strip().casefold()
+    return normalized[:128] or None
+
+
 def split_contact_identities(
     identifiers: Iterable[str],
 ) -> tuple[str | None, str | None]:

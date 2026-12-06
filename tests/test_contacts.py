@@ -109,8 +109,11 @@ class ContactTests(unittest.TestCase):
                 }
             self.assertIn("sender_jid", message_columns)
             self.assertIn("sender_lid", message_columns)
+            self.assertIn("quoted_stanza_id", message_columns)
+            self.assertIn("quoted_text", message_columns)
             self.assertIn("idx_contacts_jid", index_names)
             self.assertIn("idx_contacts_lid", index_names)
+            self.assertIn("idx_contacts_username", index_names)
 
     def test_owner_can_save_contact_by_reply_and_list_only_masked_number(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
