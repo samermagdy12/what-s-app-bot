@@ -10,10 +10,14 @@ HELP_TEXT = """Available commands (owner only, except /help):
 /models - List the available Flash models.
 /usage [today|week|all] - Show Gemini call counts and token usage by kind, model and chat.
 /status - Show the current model, uptime, active settings and paused state.
-/intent on|off - Turn the group intent check on or off.
+/autoreply on|off - Enable or disable unsolicited replies in this group.
+/intent on|off - Enable or disable unsolicited replies globally.
 /memory - Show this chat's saved facts and summary length.
 /forget [fact number] - Clear this chat's memory or remove one fact.
 /remember <text> - Save a fact for this chat.
+/mute [minutes] - Mute this chat.
+/unmute - Unmute this chat.
+/muted - List muted chats.
 /pause - Stop all bot replies (owner commands keep working).
 /resume - Resume bot replies."""
 NOT_OWNER_TEXT = "Only the owner can use this command."
@@ -25,10 +29,14 @@ KNOWN_COMMANDS = frozenset(
         "models",
         "usage",
         "status",
+        "autoreply",
         "intent",
         "memory",
         "forget",
         "remember",
+        "mute",
+        "unmute",
+        "muted",
         "pause",
         "resume",
         "whoami",

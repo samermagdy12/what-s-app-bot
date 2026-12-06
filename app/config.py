@@ -17,7 +17,15 @@ class Settings(BaseSettings):
     active_conversation_minutes: int = Field(default=10, ge=1)
     group_max_replies: int = Field(default=0, ge=0)
     group_window_minutes: int = Field(default=10, ge=1)
-    group_followup_minutes: int = Field(default=3, ge=1)
+    active_window_seconds: int = Field(default=180, ge=1)
+    group_cooldown_seconds: int = Field(default=120, ge=0)
+    auto_reply_window_seconds: int = Field(default=3600, ge=1)
+    auto_reply_min_message_chars: int = Field(default=15, ge=1)
+    auto_reply_history_limit: int = Field(default=10, ge=1)
+    max_auto_replies_per_hour: int = Field(default=6, ge=1)
+    auto_reply_probability: float = Field(default=0.25, ge=0, le=1)
+    punct_strip_probability: float = Field(default=0.7, ge=0, le=1)
+    mute_default_minutes: int = Field(default=0, ge=0)
     group_ai_intent_check: bool = True
     history_token_budget: int = Field(default=6000, ge=1)
     group_history_token_budget: int = Field(default=4000, ge=1)
@@ -35,6 +43,13 @@ class Settings(BaseSettings):
     max_response_chars: int = 1800
     host: str = "127.0.0.1"
     port: int = 8000
+
+    @field_validator("gemini_thinking_budget", mode="before")
+    @classmethod
+    def empty_thinking_budget_means_default(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return value
 
     @field_validator("group_max_replies", mode="before")
     @classmethod

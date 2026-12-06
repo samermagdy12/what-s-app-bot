@@ -114,16 +114,27 @@ endpoint requires `X-Webhook-Token`, while the local send endpoint requires
   default 10). Every non-empty message is answered while the window is active;
   activity is read from SQLite so it survives restarts. Stop phrases such as
   `اسكت`, `كفاية`, and `stop` close the window until the next explicit trigger.
-- In groups, it responds when the configured bot name appears in the message,
-  WhatsApp identifies a bot mention, or someone replies to the bot. Messages
-  directed at another member, configured short fillers, empty text, and
-  group messages that reach the configured reply limit are ignored. After a
-  reply, the triggering member stays active for `GROUP_FOLLOWUP_MINUTES`
-  (default 3), but follow-ups are
-  checked by an optional, fail-closed Gemini intent classifier
-  (`GROUP_AI_INTENT_CHECK`, default enabled). Group prompts include only that
-  member's messages and bot replies, selected by `GROUP_HISTORY_TOKEN_BUDGET`
-  (default 4000 estimated tokens). Private history uses
+- Owner stop phrases mute that chat without a reply; while muted, only an
+  owner's bot-name mention, real mention, reply to the bot, or owner command is
+  processed. `/mute [minutes]`, `/unmute`, and `/muted` manage persistent mute
+  state. `MUTE_DEFAULT_MINUTES=0` means owner stop phrases mute indefinitely;
+  Arabic/English duration phrases can set a temporary mute.
+- In groups, bot mentions, replies to the bot, the configured bot name, and
+  owner messages are always considered. After it replies, the group stays
+  active for `ACTIVE_WINDOW_SECONDS` (default 180), so each new message in that
+  window is considered. Outside the window, unsolicited replies require at
+  least `AUTO_REPLY_MIN_MESSAGE_CHARS` (default 15) of text, an enabled
+  per-group `/autoreply` setting, the global `/intent` gate, a passed cooldown,
+  available hourly reply capacity, and a successful `AUTO_REPLY_PROBABILITY`
+  (default 0.25) draw.
+  Stickers, emoji-only messages, and link-only messages are not unsolicited
+  candidates. The owner can use `/autoreply on|off` in a group; its setting is
+  persisted per group and shown by `/status` and `/usage`. Unsolicited prompts
+  include the latest `AUTO_REPLY_HISTORY_LIMIT` (default 10) group messages.
+  The reply model can return exactly `SKIP` to stay silent. Group history for
+  other replies remains scoped to the current sender and bot replies, selected
+  by `GROUP_HISTORY_TOKEN_BUDGET` (default 4000 estimated tokens). Private
+  history uses
   `HISTORY_TOKEN_BUDGET` (default 6000 estimated tokens). The estimate is one
   token per three characters, plus small per-message overhead. Group reply rate
   limiting is off by default. Set `GROUP_MAX_REPLIES` to a positive number to
@@ -131,6 +142,11 @@ endpoint requires `X-Webhook-Token`, while the local send endpoint requires
   disables the limit.
   The bridge filters messages sent by the bot itself before forwarding inbound
   events.
+- Outgoing replies have punctuation normalized: sentence-ending periods become
+  line breaks, repeated question/exclamation marks are reduced, and one final
+  question or exclamation mark is stripped with probability
+  `PUNCT_STRIP_PROBABILITY` (default 0.7). Code blocks, URLs, and quoted text
+  are preserved.
 - Conversation history is held in SQLite. Group JIDs and private-chat JIDs are
   queried independently; group history is never mixed with private history.
 - Older messages are compacted into a per-chat rolling summary after
@@ -144,7 +160,9 @@ endpoint requires `X-Webhook-Token`, while the local send endpoint requires
   owner-only.
 - Slash commands are handled before reply policy/model generation. Non-owners
   can use only `/help`; owner commands include `/model`, `/models`, `/usage`,
-  `/status`, `/intent`, `/pause`, and `/resume`. Current model, intent-check,
+  `/status`, `/autoreply`, `/intent`, `/mute`, `/unmute`, `/muted`, `/pause`,
+  and `/resume`.
+  Current model, intent-check,
   and pause settings persist in SQLite. Gemini usage rows store a one-way
   truncated hash of each chat identifier rather than the identifier itself.
   `/help` displays the full command list to everyone. Other known commands get
@@ -202,8 +220,16 @@ are placeholders only. For two independent long random tokens in PowerShell:
 | `ACTIVE_CONVERSATION_MINUTES` | Private-chat active window | `10` |
 | `GROUP_MAX_REPLIES` | Group rate-limit count; `0` disables it | `0` |
 | `GROUP_WINDOW_MINUTES` | Group rate-limit window | `10` |
-| `GROUP_FOLLOWUP_MINUTES` | Group follow-up window | `3` |
-| `GROUP_AI_INTENT_CHECK` | Use Gemini to check group follow-ups | `true` |
+| `ACTIVE_WINDOW_SECONDS` | Group-wide active window after a bot reply | `180` |
+| `GROUP_COOLDOWN_SECONDS` | Minimum time after the last group bot reply before a random jump-in | `120` |
+| `AUTO_REPLY_WINDOW_SECONDS` | Rolling window for unsolicited reply counts | `3600` |
+| `AUTO_REPLY_MIN_MESSAGE_CHARS` | Minimum text length for unsolicited candidates | `15` |
+| `AUTO_REPLY_HISTORY_LIMIT` | Recent group messages included for unsolicited replies | `10` |
+| `MAX_AUTO_REPLIES_PER_HOUR` | Maximum unsolicited replies per group per rolling hour | `6` |
+| `AUTO_REPLY_PROBABILITY` | Probability of considering an otherwise eligible unsolicited message | `0.25` |
+| `PUNCT_STRIP_PROBABILITY` | Probability of removing one final `!`, `?`, or `؟` | `0.7` |
+| `MUTE_DEFAULT_MINUTES` | Default duration for owner stop-phrase mutes; `0` is indefinite | `0` |
+| `GROUP_AI_INTENT_CHECK` | Global gate for unsolicited group replies | `true` |
 | `HISTORY_TOKEN_BUDGET` | Private recent-history token estimate budget | `6000` |
 | `GROUP_HISTORY_TOKEN_BUDGET` | Group recent-history token estimate budget | `4000` |
 | `SUMMARY_TRIGGER_MESSAGES` | Older messages before rolling summary | `20` |

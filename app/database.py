@@ -65,6 +65,21 @@ def _safe_group_label(label: str) -> str:
     return value[:40]
 
 
+def _safe_chat_label(label: str, is_group: bool) -> str:
+    if is_group:
+        return "Group chat"
+    value = label.strip()
+    digits = re.sub(r"\D", "", value)
+    if (
+        not value
+        or "@" in value
+        or not re.search(r"[A-Za-z]", value)
+        or len(digits) >= 7
+    ):
+        return "Private chat"
+    return value[:64]
+
+
 def _history_content(row: sqlite3.Row, is_group: bool) -> str:
     content = _strip_owner_marker(str(row["content"]))
     if is_group and ": " in content:
@@ -150,6 +165,41 @@ class MessageStore:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS chat_state (
+                    chat_id TEXT PRIMARY KEY,
+                    is_group INTEGER NOT NULL CHECK (is_group IN (0, 1)),
+                    chat_label TEXT NOT NULL,
+                    muted_until TEXT,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS group_reply_state (
+                    chat_id TEXT PRIMARY KEY,
+                    auto_reply_enabled INTEGER NOT NULL DEFAULT 1
+                        CHECK (auto_reply_enabled IN (0, 1)),
+                    last_bot_message_at TEXT,
+                    active_until TEXT
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS group_auto_reply_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id TEXT NOT NULL,
+                    sent_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_group_auto_reply_events_chat_time "
+                "ON group_auto_reply_events(chat_id, sent_at)"
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS usage (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
@@ -216,6 +266,79 @@ class MessageStore:
                 """,
                 (key, value, datetime.now(timezone.utc).isoformat()),
             )
+
+    def set_chat_mute(
+        self,
+        chat_id: str,
+        is_group: bool,
+        chat_label: str,
+        muted_until: datetime | None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        expiry = muted_until.astimezone(timezone.utc).isoformat() if muted_until else None
+        safe_label = _safe_chat_label(chat_label, is_group)
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO chat_state (
+                    chat_id, is_group, chat_label, muted_until, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    is_group = excluded.is_group,
+                    chat_label = excluded.chat_label,
+                    muted_until = excluded.muted_until,
+                    updated_at = excluded.updated_at
+                """,
+                (chat_id, int(is_group), safe_label, expiry, now),
+            )
+
+    def is_chat_muted(
+        self,
+        chat_id: str,
+        now: datetime | None = None,
+    ) -> bool:
+        current_time = now or datetime.now(timezone.utc)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT muted_until FROM chat_state WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            muted_until = row["muted_until"]
+            if muted_until is None:
+                return True
+            if datetime.fromisoformat(str(muted_until)) > current_time:
+                return True
+            connection.execute(
+                "DELETE FROM chat_state WHERE chat_id = ?",
+                (chat_id,),
+            )
+        return False
+
+    def unmute_chat(self, chat_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM chat_state WHERE chat_id = ?",
+                (chat_id,),
+            )
+
+    def list_muted_chat_labels(
+        self,
+        now: datetime | None = None,
+    ) -> list[str]:
+        current_time = now or datetime.now(timezone.utc)
+        now_text = current_time.isoformat()
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM chat_state WHERE muted_until IS NOT NULL AND muted_until <= ?",
+                (now_text,),
+            )
+            rows = connection.execute(
+                "SELECT chat_label FROM chat_state ORDER BY updated_at DESC"
+            ).fetchall()
+        return [str(row["chat_label"]) for row in rows]
 
     def record_usage(
         self,
@@ -591,13 +714,141 @@ class MessageStore:
                 (message_id,),
             )
 
+    def get_group_reply_state(
+        self,
+        chat_id: str,
+        since: datetime,
+        active_window_seconds: int | None = None,
+    ) -> dict[str, object]:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT auto_reply_enabled, last_bot_message_at, active_until
+                FROM group_reply_state WHERE chat_id = ?
+                """,
+                (chat_id,),
+            ).fetchone()
+            if row is None or not row["last_bot_message_at"]:
+                latest_reply = connection.execute(
+                    """
+                    SELECT created_at FROM messages
+                    WHERE chat_id = ? AND is_group = 1 AND role = 'assistant'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (chat_id,),
+                ).fetchone()
+                if latest_reply is not None:
+                    last_bot_message_at = datetime.fromisoformat(
+                        str(latest_reply["created_at"])
+                    )
+                    active_until = (
+                        last_bot_message_at
+                        + timedelta(seconds=active_window_seconds)
+                        if active_window_seconds is not None
+                        else None
+                    )
+                    if row is None:
+                        connection.execute(
+                            """
+                            INSERT INTO group_reply_state (
+                                chat_id, auto_reply_enabled, last_bot_message_at,
+                                active_until
+                            ) VALUES (?, 1, ?, ?)
+                            """,
+                            (
+                                chat_id,
+                                last_bot_message_at.isoformat(),
+                                active_until.isoformat() if active_until else None,
+                            ),
+                        )
+                    else:
+                        connection.execute(
+                            """
+                            UPDATE group_reply_state
+                            SET last_bot_message_at = ?, active_until = ?
+                            WHERE chat_id = ?
+                            """,
+                            (
+                                last_bot_message_at.isoformat(),
+                                active_until.isoformat() if active_until else None,
+                                chat_id,
+                            ),
+                        )
+                    row = connection.execute(
+                        """
+                        SELECT auto_reply_enabled, last_bot_message_at, active_until
+                        FROM group_reply_state WHERE chat_id = ?
+                        """,
+                        (chat_id,),
+                    ).fetchone()
+            connection.execute(
+                """
+                DELETE FROM group_auto_reply_events
+                WHERE chat_id = ? AND sent_at < ?
+                """,
+                (chat_id, since.isoformat()),
+            )
+            auto_reply_count = connection.execute(
+                """
+                SELECT COUNT(*) AS reply_count FROM group_auto_reply_events
+                WHERE chat_id = ? AND sent_at >= ?
+                """,
+                (chat_id, since.isoformat()),
+            ).fetchone()
+
+        return {
+            "auto_reply_enabled": (
+                bool(row["auto_reply_enabled"]) if row is not None else True
+            ),
+            "last_bot_message_at": (
+                datetime.fromisoformat(str(row["last_bot_message_at"]))
+                if row is not None and row["last_bot_message_at"]
+                else None
+            ),
+            "active_until": (
+                datetime.fromisoformat(str(row["active_until"]))
+                if row is not None and row["active_until"]
+                else None
+            ),
+            "auto_replies_last_hour": int(auto_reply_count["reply_count"]),
+        }
+
+    def set_group_auto_reply_enabled(self, chat_id: str, enabled: bool) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO group_reply_state (chat_id, auto_reply_enabled)
+                VALUES (?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    auto_reply_enabled = excluded.auto_reply_enabled
+                """,
+                (chat_id, int(enabled)),
+            )
+
+    def end_group_active_window(self, chat_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE group_reply_state SET active_until = NULL WHERE chat_id = ?",
+                (chat_id,),
+            )
+
     def add_assistant_message(
         self,
         chat_id: str,
         is_group: bool,
         content: str,
         reply_to_sender_id: str | None = None,
+        *,
+        active_window_seconds: int | None = None,
+        unsolicited: bool = False,
     ) -> None:
+        now = datetime.now(timezone.utc)
+        now_text = now.isoformat()
+        active_until = (
+            (now + timedelta(seconds=active_window_seconds)).isoformat()
+            if is_group and active_window_seconds is not None
+            else None
+        )
         with self._connect() as connection:
             connection.execute(
                 """
@@ -611,10 +862,31 @@ class MessageStore:
                     chat_id,
                     int(is_group),
                     content,
-                    datetime.now(timezone.utc).isoformat(),
+                    now_text,
                     reply_to_sender_id,
                 ),
             )
+            if is_group:
+                connection.execute(
+                    """
+                    INSERT INTO group_reply_state (
+                        chat_id, auto_reply_enabled, last_bot_message_at, active_until
+                    )
+                    VALUES (?, 1, ?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        last_bot_message_at = excluded.last_bot_message_at,
+                        active_until = excluded.active_until
+                    """,
+                    (chat_id, now_text, active_until),
+                )
+                if unsolicited:
+                    connection.execute(
+                        """
+                        INSERT INTO group_auto_reply_events (chat_id, sent_at)
+                        VALUES (?, ?)
+                        """,
+                        (chat_id, now_text),
+                    )
 
     def history(
         self,

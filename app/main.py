@@ -3,6 +3,7 @@ import base64
 import binascii
 import hmac
 import logging
+import random
 import re
 import sqlite3
 from contextlib import asynccontextmanager
@@ -33,11 +34,20 @@ from app.gemini import (
     trim_history_to_token_budget,
 )
 from app.models import IncomingMessage
+from app.punctuation import clean_punctuation
 from app.policy import (
+    GroupMessageContext,
+    GroupReplyState,
+    ReplyDecision,
     ReplyStatus,
+    has_explicit_group_signal,
     is_conversation_active,
+    is_bot_name_mentioned,
     is_short_filler,
+    is_stop_phrase,
+    parse_stop_duration_minutes,
     should_quote_reply,
+    should_consider_reply,
     should_reply,
 )
 
@@ -51,6 +61,11 @@ MAX_STICKER_BYTES = 300 * 1024
 MAX_CHAT_FACTS = 40
 SUMMARY_INPUT_TOKEN_BUDGET = 6000
 MODELS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
+SILENT_TOKEN_PATTERN = re.compile(r"\[\s*SILENT\s*\]", re.IGNORECASE)
+
+
+def _strip_silent_token(text: str) -> str:
+    return re.sub(r"[ \t]{2,}", " ", SILENT_TOKEN_PATTERN.sub(" ", text)).strip()
 
 
 def _normalize_jid(jid: str) -> str:
@@ -138,6 +153,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "Command response delivery failed (error_type=%s)",
                 type(exc).__name__,
             )
+
+    async def chat_is_muted(chat_id: str) -> bool:
+        try:
+            return await asyncio.to_thread(store.is_chat_muted, chat_id)
+        except sqlite3.Error as exc:
+            logger.exception("Could not check chat mute state")
+            raise HTTPException(
+                status_code=503,
+                detail="Chat mute state is unavailable",
+            ) from exc
 
     async def update_presence(chat_id: str, action: str) -> None:
         try:
@@ -254,6 +279,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             else:
                 try:
                     response_text = usage_report(period)
+                    if message.is_group:
+                        group_state = await asyncio.to_thread(
+                            store.get_group_reply_state,
+                            message.chat_id,
+                            datetime.now(timezone.utc)
+                            - timedelta(
+                                seconds=config.auto_reply_window_seconds
+                            ),
+                            config.active_window_seconds,
+                        )
+                        response_text += (
+                            "\nGroup auto-reply (this group): "
+                            f"{'on' if group_state['auto_reply_enabled'] else 'off'}"
+                        )
                 except sqlite3.Error:
                     logger.exception("Could not read Gemini usage")
                     response_text = "Could not read usage right now."
@@ -270,15 +309,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 f"Model: {config.gemini_model} | Uptime: {uptime_text()} | "
                 f"Private conversation: {config.active_conversation_minutes} min | "
                 f"Group rate limit: {group_rate_limit} | "
-                f"Group follow-up: {config.group_followup_minutes} min | "
+                f"Group active window: {config.active_window_seconds} sec | "
+                f"Group cooldown: {config.group_cooldown_seconds} sec | "
                 f"Private history budget: {config.history_token_budget} tokens | "
                 f"Group history budget: {config.group_history_token_budget} tokens | "
                 f"Group filler filter: "
                 f"{'on' if config.group_ignored_fillers.strip() else 'off'} | "
-                f"Group intent check: "
+                f"Unsolicited replies globally: "
                 f"{'on' if config.group_ai_intent_check else 'off'} | "
                 f"Paused: {'yes' if runtime_paused else 'no'}"
             )
+            if message.is_group:
+                try:
+                    group_state = await asyncio.to_thread(
+                        store.get_group_reply_state,
+                        message.chat_id,
+                        datetime.now(timezone.utc)
+                        - timedelta(seconds=config.auto_reply_window_seconds),
+                        config.active_window_seconds,
+                    )
+                except sqlite3.Error:
+                    logger.exception("Could not read group auto-reply setting")
+                    response_text += " | Group auto-reply: unavailable"
+                else:
+                    response_text += (
+                        " | Group auto-reply (this group): "
+                        f"{'on' if group_state['auto_reply_enabled'] else 'off'}"
+                    )
+        elif command_name == "autoreply":
+            if not message.is_group:
+                response_text = "This command works in groups only."
+            elif len(arguments) != 1 or arguments[0].casefold() not in {
+                "on",
+                "off",
+            }:
+                response_text = "Usage: /autoreply on|off."
+            else:
+                enabled = arguments[0].casefold() == "on"
+                try:
+                    await asyncio.to_thread(
+                        store.set_group_auto_reply_enabled,
+                        message.chat_id,
+                        enabled,
+                    )
+                except sqlite3.Error:
+                    logger.exception("Could not save group auto-reply setting")
+                    response_text = "Could not save the group setting."
+                else:
+                    response_text = (
+                        "Unsolicited group replies enabled."
+                        if enabled
+                        else "Unsolicited group replies disabled."
+                    )
         elif command_name == "intent":
             if len(arguments) != 1 or arguments[0].casefold() not in {"on", "off"}:
                 response_text = "Usage: /intent on|off."
@@ -292,7 +374,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 else:
                     config.group_ai_intent_check = enabled
                     response_text = (
-                        f"Group intent check {'enabled' if enabled else 'disabled'}."
+                        "Unsolicited group replies globally "
+                        f"{'enabled' if enabled else 'disabled'}."
                     )
         elif command_name == "memory":
             if arguments:
@@ -385,6 +468,70 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "Fact saved for this chat."
                         if added
                         else "That fact is already saved."
+                    )
+        elif command_name == "mute":
+            if len(arguments) > 1 or (
+                arguments and not arguments[0].isdigit()
+            ):
+                response_text = "Usage: /mute [minutes]."
+            else:
+                minutes = (
+                    int(arguments[0])
+                    if arguments
+                    else config.mute_default_minutes
+                )
+                try:
+                    muted_until = (
+                        datetime.now(timezone.utc) + timedelta(minutes=minutes)
+                        if minutes > 0
+                        else None
+                    )
+                except OverflowError:
+                    response_text = "Mute duration is too long."
+                else:
+                    try:
+                        await asyncio.to_thread(
+                            store.set_chat_mute,
+                            message.chat_id,
+                            message.is_group,
+                            message.sender_name,
+                            muted_until,
+                        )
+                    except sqlite3.Error:
+                        logger.exception("Could not persist chat mute")
+                        response_text = "Could not mute this chat."
+                    else:
+                        response_text = (
+                            f"Chat muted for {minutes} minutes."
+                            if minutes > 0
+                            else "Chat muted until an owner unmutes it."
+                        )
+        elif command_name == "unmute":
+            if arguments:
+                response_text = "Usage: /unmute."
+            else:
+                try:
+                    await asyncio.to_thread(store.unmute_chat, message.chat_id)
+                except sqlite3.Error:
+                    logger.exception("Could not persist chat unmute")
+                    response_text = "Could not unmute this chat."
+                else:
+                    response_text = "Chat unmuted."
+        elif command_name == "muted":
+            if arguments:
+                response_text = "Usage: /muted."
+            else:
+                try:
+                    labels = await asyncio.to_thread(store.list_muted_chat_labels)
+                except sqlite3.Error:
+                    logger.exception("Could not list muted chats")
+                    response_text = "Could not list muted chats."
+                else:
+                    response_text = (
+                        "Muted chats:\n"
+                        + "\n".join(f"- {label}" for label in labels)
+                        if labels
+                        else "No muted chats."
                     )
         elif command_name == "pause":
             try:
@@ -660,6 +807,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         message: IncomingMessage,
         request_started_at: float,
         reply_history: list[dict[str, str]] | None = None,
+        unsolicited: bool = False,
     ) -> None:
         presence_start_task: asyncio.Task[None] | None = None
         if config.enable_typing_indicator:
@@ -673,6 +821,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 message,
                 request_started_at,
                 reply_history,
+                unsolicited,
             )
         finally:
             if presence_start_task is not None:
@@ -685,17 +834,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         message: IncomingMessage,
         request_started_at: float,
         reply_history: list[dict[str, str]] | None = None,
+        unsolicited: bool = False,
     ) -> None:
         try:
             if reply_history is None:
                 if message.is_group:
-                    history_task = asyncio.to_thread(
-                        store.group_conversation_history,
-                        message.chat_id,
-                        message.sender_id,
-                        None,
-                        message.message_id,
-                    )
+                    if unsolicited:
+                        history_task = asyncio.to_thread(
+                            store.history,
+                            message.chat_id,
+                            True,
+                            config.auto_reply_history_limit,
+                            message.message_id,
+                        )
+                    else:
+                        history_task = asyncio.to_thread(
+                            store.group_conversation_history,
+                            message.chat_id,
+                            message.sender_id,
+                            None,
+                            message.message_id,
+                        )
                 else:
                     history_task = asyncio.to_thread(
                         store.history,
@@ -776,6 +935,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             perf_counter() - gemini_started_at,
             message.message_id,
         )
+        if message.is_group and unsolicited and answer.strip() == "SKIP":
+            try:
+                store.mark_processed(message.message_id)
+            except sqlite3.Error:
+                logger.exception(
+                    "Could not finalize skipped group message (message_id=%s)",
+                    message.message_id,
+                )
+                store.release_message(message.message_id)
+                log_total_time(message.message_id, request_started_at)
+                return
+            logger.info(
+                "Reply decision=IGNORE reason=model_skip message_id=%s group=True",
+                message.message_id,
+            )
+            log_total_time(message.message_id, request_started_at)
+            return
+        has_silent_token = SILENT_TOKEN_PATTERN.search(answer) is not None
+        answer = _strip_silent_token(answer)
+        if not answer:
+            try:
+                store.mark_processed(message.message_id)
+            except sqlite3.Error:
+                logger.exception(
+                    "Could not finalize silent message (message_id=%s)",
+                    message.message_id,
+                )
+                store.release_message(message.message_id)
+                log_total_time(message.message_id, request_started_at)
+                return
+            logger.info(
+                "Reply decision=IGNORE reason=%s message_id=%s group=%s",
+                "model_silent" if has_silent_token else "empty_model_reply",
+                message.message_id,
+                message.is_group,
+            )
+            log_total_time(message.message_id, request_started_at)
+            return
+        strip_trailing_mark = (
+            bool(answer.rstrip())
+            and answer.rstrip()[-1] in "!?؟"
+            and random.random() < config.punct_strip_probability
+        )
+        answer = clean_punctuation(
+            answer,
+            strip_trailing_mark=strip_trailing_mark,
+        )
         try:
             store.mark_processed(message.message_id)
         except sqlite3.Error:
@@ -840,6 +1046,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 message.is_group,
                 answer,
                 reply_to_sender_id=message.sender_id if message.is_group else None,
+                active_window_seconds=(
+                    config.active_window_seconds if message.is_group else None
+                ),
+                unsolicited=unsolicited,
             )
         except sqlite3.Error:
             logger.exception(
@@ -855,78 +1065,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         schedule_memory_maintenance(message)
         log_total_time(message.message_id, request_started_at)
-
-    async def process_ambiguous_message(
-        message: IncomingMessage,
-        request_started_at: float,
-    ) -> None:
-        try:
-            context, reply_history = await asyncio.gather(
-                asyncio.to_thread(
-                    store.group_conversation_history,
-                    message.chat_id,
-                    message.sender_id,
-                    3,
-                ),
-                asyncio.to_thread(
-                    store.group_conversation_history,
-                    message.chat_id,
-                    message.sender_id,
-                    None,
-                    message.message_id,
-                ),
-            )
-        except sqlite3.Error:
-            logger.exception(
-                "Could not load classifier context (message_id=%s)",
-                message.message_id,
-            )
-            store.release_message(message.message_id)
-            log_total_time(message.message_id, request_started_at)
-            return
-
-        started_at = perf_counter()
-        try:
-            addressed = await gemini.is_group_message_addressed(
-                context,
-                message.text,
-                chat_ref=store.hash_chat_ref(message.chat_id),
-            )
-        except Exception as exc:
-            logger.warning(
-                "Group intent classifier failed closed (error_type=%s)",
-                type(exc).__name__,
-            )
-            addressed = False
-        logger.info(
-            "Classifier time_seconds=%.3f result=%s message_id=%s",
-            perf_counter() - started_at,
-            "YES" if addressed else "NO",
-            message.message_id,
-        )
-        if not addressed:
-            try:
-                store.mark_processed(message.message_id)
-            except sqlite3.Error:
-                logger.exception(
-                    "Could not finalize ignored ambiguous message (message_id=%s)",
-                    message.message_id,
-                )
-                store.release_message(message.message_id)
-                log_total_time(message.message_id, request_started_at)
-                return
-            logger.info(
-                "Reply decision=IGNORE reason=classifier_no message_id=%s group=True",
-                message.message_id,
-            )
-            log_total_time(message.message_id, request_started_at)
-            return
-
-        logger.info(
-            "Reply decision=REPLY reason=classifier_yes message_id=%s group=True",
-            message.message_id,
-        )
-        await process_message(message, request_started_at, reply_history)
 
     @application.get("/health")
     async def health() -> dict[str, str]:
@@ -965,6 +1103,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         command = parse_command(message.text)
         if command is not None:
+            if not sender_is_owner and await chat_is_muted(message.chat_id):
+                logger.info(
+                    "Reply decision=IGNORE reason=chat_muted message_id=%s group=%s",
+                    message.message_id,
+                    message.is_group,
+                )
+                log_total_time(message.message_id, request_started_at)
+                return {"status": "ignored"}
             if command.name != "help" and command.name not in KNOWN_COMMANDS:
                 if not sender_is_owner:
                     return {"status": "ignored"}
@@ -991,6 +1137,72 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             bool(quoted_participant) and quoted_participant in bot_jids
         )
         replies_to_other_user = bool(message.quoted_message_id) and not is_reply_to_bot
+
+        if sender_is_owner and is_stop_phrase(message.text):
+            minutes = (
+                parse_stop_duration_minutes(message.text)
+                or config.mute_default_minutes
+            )
+            try:
+                muted_until = (
+                    datetime.now(timezone.utc) + timedelta(minutes=minutes)
+                    if minutes > 0
+                    else None
+                )
+            except OverflowError:
+                muted_until = None
+                minutes = 0
+            try:
+                await asyncio.to_thread(
+                    store.set_chat_mute,
+                    message.chat_id,
+                    message.is_group,
+                    message.sender_name,
+                    muted_until,
+                )
+            except sqlite3.Error as exc:
+                logger.exception("Could not persist owner stop-phrase mute")
+                raise HTTPException(
+                    status_code=503,
+                    detail="Chat mute state is unavailable",
+                ) from exc
+            logger.info(
+                "Reply decision=IGNORE reason=owner_stop_phrase_mute "
+                "mute_minutes=%s message_id=%s group=%s",
+                minutes,
+                message.message_id,
+                message.is_group,
+            )
+            log_total_time(message.message_id, request_started_at)
+            return {"status": "ignored"}
+
+        if await chat_is_muted(message.chat_id):
+            owner_trigger = sender_is_owner and (
+                is_bot_name_mentioned(message.text, config.bot_name)
+                or is_mentioned
+                or is_reply_to_bot
+            )
+            if not owner_trigger:
+                logger.info(
+                    "Reply decision=IGNORE reason=chat_muted message_id=%s group=%s",
+                    message.message_id,
+                    message.is_group,
+                )
+                log_total_time(message.message_id, request_started_at)
+                return {"status": "ignored"}
+            try:
+                await asyncio.to_thread(store.unmute_chat, message.chat_id)
+            except sqlite3.Error as exc:
+                logger.exception("Could not persist owner-triggered unmute")
+                raise HTTPException(
+                    status_code=503,
+                    detail="Chat mute state is unavailable",
+                ) from exc
+            logger.info(
+                "Chat unmuted reason=owner_trigger message_id=%s group=%s",
+                message.message_id,
+                message.is_group,
+            )
 
         is_sticker = message.sticker_base64 is not None
         message_text = message.text.strip()
@@ -1053,21 +1265,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         now = datetime.now(timezone.utc)
         conversation_active = False
         rate_limited = False
-        is_active_sender = False
-        other_member_spoke_since_reply = False
-        group_stopped = False
+        unsolicited = False
         if message.is_group:
-            active_state_task = asyncio.to_thread(
-                store.get_group_active_state,
+            state_since = now - timedelta(
+                seconds=config.auto_reply_window_seconds
+            )
+            group_state_result = asyncio.to_thread(
+                store.get_group_reply_state,
                 message.chat_id,
-                config.group_followup_minutes,
-                now=now,
-                exclude_message_id=message.message_id,
+                state_since,
+                config.active_window_seconds,
             )
             if config.group_max_replies > 0:
-                replies_since = now - timedelta(minutes=config.group_window_minutes)
-                active_state, reply_count = await asyncio.gather(
-                    active_state_task,
+                replies_since = now - timedelta(
+                    minutes=config.group_window_minutes
+                )
+                group_state_data, reply_count = await asyncio.gather(
+                    group_state_result,
                     asyncio.to_thread(
                         store.count_group_replies_since,
                         message.chat_id,
@@ -1076,9 +1290,70 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 rate_limited = reply_count >= config.group_max_replies
             else:
-                active_state = await active_state_task
-            active_sender, other_member_spoke_since_reply, group_stopped = active_state
-            is_active_sender = active_sender == message.sender_id
+                group_state_data = await group_state_result
+
+            group_message = GroupMessageContext(
+                text=history_text,
+                bot_name=config.bot_name,
+                is_mentioned=is_mentioned,
+                is_reply_to_bot=is_reply_to_bot,
+                is_owner=sender_is_owner,
+                is_sticker=is_sticker,
+                mentions_other_user=mentions_other_user,
+                replies_to_other_user=replies_to_other_user,
+                is_filler=is_short_filler(
+                    history_text,
+                    config.group_ignored_fillers,
+                ),
+            )
+            active_until = group_state_data["active_until"]
+            group_state = GroupReplyState(
+                last_bot_message_at=group_state_data["last_bot_message_at"],
+                active_until=active_until,
+                auto_reply_enabled=(
+                    bool(group_state_data["auto_reply_enabled"])
+                    and config.group_ai_intent_check
+                ),
+                auto_replies_last_hour=int(
+                    group_state_data["auto_replies_last_hour"]
+                ),
+                now=now,
+                cooldown_seconds=config.group_cooldown_seconds,
+                min_message_chars=config.auto_reply_min_message_chars,
+                max_auto_replies_per_hour=config.max_auto_replies_per_hour,
+                probability=config.auto_reply_probability,
+            )
+            explicit_group_signal = has_explicit_group_signal(group_message)
+            group_window_active = (
+                isinstance(active_until, datetime) and now <= active_until
+            )
+            unsolicited = not explicit_group_signal and not group_window_active
+            considered = should_consider_reply(group_message, group_state)
+            if is_stop_phrase(history_text):
+                await asyncio.to_thread(
+                    store.end_group_active_window,
+                    message.chat_id,
+                )
+                decision = ReplyDecision(ReplyStatus.IGNORE, "stop_phrase")
+            elif rate_limited:
+                decision = ReplyDecision(
+                    ReplyStatus.IGNORE,
+                    "group_rate_limited",
+                )
+            elif considered:
+                reason = (
+                    "explicit_bot_signal"
+                    if explicit_group_signal
+                    else "group_active_window"
+                    if group_window_active
+                    else "auto_reply_candidate"
+                )
+                decision = ReplyDecision(ReplyStatus.REPLY, reason)
+            else:
+                decision = ReplyDecision(
+                    ReplyStatus.IGNORE,
+                    "group_auto_reply_policy",
+                )
         else:
             last_bot_reply_at, last_message_at = await asyncio.gather(
                 asyncio.to_thread(store.last_bot_reply_at, message.chat_id),
@@ -1104,15 +1379,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 window_minutes=config.active_conversation_minutes,
             )
 
-        if is_sticker:
-            sticker_addressed = (
-                (is_mentioned or is_reply_to_bot)
-                if message.is_group
-                else (
-                    conversation_active
-                    or is_mentioned
-                    or is_reply_to_bot
+        if is_sticker and message.is_group:
+            sticker_addressed = sender_is_owner or is_mentioned or is_reply_to_bot
+            if (
+                not sticker_addressed
+                or mentions_other_user
+                or replies_to_other_user
+            ):
+                store.mark_processed(message.message_id)
+                logger.info(
+                    "Reply decision=IGNORE reason=sticker_not_addressed message_id=%s group=True",
+                    message.message_id,
                 )
+                log_total_time(message.message_id, request_started_at)
+                return {"status": "ignored"}
+
+        if is_sticker and not message.is_group:
+            sticker_addressed = (
+                conversation_active or is_mentioned or is_reply_to_bot
             )
             if (
                 not sticker_addressed
@@ -1128,25 +1412,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 log_total_time(message.message_id, request_started_at)
                 return {"status": "ignored"}
 
-        decision = should_reply(
-            history_text,
-            is_group=message.is_group,
-            is_mentioned=is_mentioned,
-            is_reply_to_bot=is_reply_to_bot,
-            bot_name=config.bot_name,
-            conversation_active=conversation_active,
-            rate_limited=rate_limited,
-            rate_limit_enabled=config.group_max_replies > 0,
-            is_active_sender=is_active_sender,
-            other_member_spoke_since_reply=other_member_spoke_since_reply,
-            group_stopped=group_stopped,
-            mentions_other_user=mentions_other_user,
-            replies_to_other_user=replies_to_other_user,
-            is_filler=is_short_filler(
+        if not message.is_group:
+            decision = should_reply(
                 history_text,
-                config.group_ignored_fillers,
-            ),
-        )
+                is_group=False,
+                is_mentioned=is_mentioned,
+                is_reply_to_bot=is_reply_to_bot,
+                bot_name=config.bot_name,
+                conversation_active=conversation_active,
+            )
         logger.info(
             "Reply decision=%s reason=%s message_id=%s group=%s",
             decision.status.value,
@@ -1165,31 +1439,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log_total_time(message.message_id, request_started_at)
             return {"status": "ignored"}
 
-        if decision.status is ReplyStatus.AMBIGUOUS and not config.group_ai_intent_check:
-            store.mark_processed(message.message_id)
-            logger.info(
-                "Reply decision=IGNORE reason=classifier_disabled message_id=%s group=True",
-                message.message_id,
-            )
-            log_total_time(message.message_id, request_started_at)
-            return {"status": "ignored"}
-
         if not store.claim_message(message.message_id):
             log_total_time(message.message_id, request_started_at)
             return {"status": "processing"}
 
-        if decision.status is ReplyStatus.AMBIGUOUS:
-            background_tasks.add_task(
-                process_ambiguous_message,
-                message,
-                request_started_at,
-            )
-        else:
-            background_tasks.add_task(
-                process_message,
-                message,
-                request_started_at,
-            )
+        background_tasks.add_task(
+            process_message,
+            message,
+            request_started_at,
+            None,
+            unsolicited,
+        )
         return {"status": "accepted"}
 
     return application

@@ -1,15 +1,39 @@
 from dataclasses import dataclass
 from enum import Enum
+import random
 import re
 import unicodedata
 from datetime import datetime, timedelta
 
 _ARABIC_QUESTION = re.compile(r"[؟?]")
+_URL = re.compile(
+    r"(?:https?://|www\.)\S+"
+    r"|(?<![\w@])(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?:/\S*)?",
+    re.IGNORECASE,
+)
 _DIRECT_REQUEST = re.compile(
     r"\b(?:ممكن|عايز|عاوز|قول|اشرح|ساعدني|رد|ترجم|احكي|اقترح)\b",
     re.IGNORECASE,
 )
-_STOP_PHRASES = {"اسكت", "كفاية", "خلاص", "stop"}
+STOP_PHRASES = (
+    "اسكت",
+    "اسكتي",
+    "كفاية",
+    "بس كده",
+    "خلاص",
+    "بس",
+    "stop",
+    "shut up",
+    "be quiet",
+)
+_STOP_PREFIX_MAX_WORDS = 6
+_ARABIC_DIGITS = str.maketrans(
+    {
+        chr(base + digit): str(digit)
+        for base in (0x0660, 0x06F0)
+        for digit in range(10)
+    }
+)
 _ARABIC_NORMALIZATION = str.maketrans(
     {
         "أ": "ا",
@@ -36,6 +60,32 @@ class ReplyDecision:
         return self.status is ReplyStatus.REPLY
 
 
+@dataclass(frozen=True)
+class GroupMessageContext:
+    text: str
+    bot_name: str
+    is_mentioned: bool = False
+    is_reply_to_bot: bool = False
+    is_owner: bool = False
+    is_sticker: bool = False
+    mentions_other_user: bool = False
+    replies_to_other_user: bool = False
+    is_filler: bool = False
+
+
+@dataclass(frozen=True)
+class GroupReplyState:
+    last_bot_message_at: datetime | None
+    active_until: datetime | None
+    auto_reply_enabled: bool
+    auto_replies_last_hour: int
+    now: datetime
+    cooldown_seconds: int
+    min_message_chars: int
+    max_auto_replies_per_hour: int
+    probability: float
+
+
 def normalize_arabic(text: str) -> str:
     without_diacritics = "".join(
         character
@@ -53,9 +103,115 @@ def is_bot_name_mentioned(text: str, bot_name: str) -> bool:
     return re.search(pattern, normalize_arabic(text), re.IGNORECASE) is not None
 
 
-def is_stop_phrase(text: str) -> bool:
-    normalized = re.sub(r"[\W_]+", " ", text.casefold()).strip()
-    return normalized in _STOP_PHRASES
+def has_explicit_group_signal(message: GroupMessageContext) -> bool:
+    return bool(
+        message.is_mentioned
+        or message.is_reply_to_bot
+        or message.is_owner
+        or is_bot_name_mentioned(message.text, message.bot_name)
+    )
+
+
+def should_consider_reply(
+    message: GroupMessageContext,
+    group_state: GroupReplyState,
+) -> bool:
+    if has_explicit_group_signal(message):
+        return True
+
+    if (
+        group_state.active_until is not None
+        and group_state.now <= group_state.active_until
+    ):
+        return True
+
+    if (
+        not group_state.auto_reply_enabled
+        or message.is_sticker
+        or message.mentions_other_user
+        or message.replies_to_other_user
+        or message.is_filler
+        or is_stop_phrase(message.text)
+        or len(message.text.strip()) < group_state.min_message_chars
+    ):
+        return False
+
+    text_without_urls = _URL.sub("", message.text).strip()
+    if not any(character.isalnum() for character in text_without_urls):
+        return False
+
+    if group_state.last_bot_message_at is not None:
+        elapsed = group_state.now - group_state.last_bot_message_at
+        if elapsed < timedelta(seconds=group_state.cooldown_seconds):
+            return False
+
+    if (
+        group_state.auto_replies_last_hour
+        >= group_state.max_auto_replies_per_hour
+    ):
+        return False
+
+    return random.random() < group_state.probability
+
+
+def _normalized_stop_text(text: str) -> str:
+    normalized = normalize_arabic(text).casefold().translate(_ARABIC_DIGITS)
+    return re.sub(r"[\W_]+", " ", normalized).strip()
+
+
+def _stop_phrase_match(
+    text: str,
+    phrases: tuple[str, ...] = STOP_PHRASES,
+) -> tuple[str, str] | None:
+    normalized = _normalized_stop_text(text)
+    words = normalized.split()
+    for phrase in sorted(phrases, key=lambda value: len(value.split()), reverse=True):
+        normalized_phrase = _normalized_stop_text(phrase)
+        if normalized == normalized_phrase:
+            return normalized_phrase, ""
+        if (
+            normalized.startswith(f"{normalized_phrase} ")
+            and len(words) <= _STOP_PREFIX_MAX_WORDS
+        ):
+            return normalized_phrase, normalized[len(normalized_phrase) :].strip()
+    return None
+
+
+def is_stop_phrase(text: str, phrases: tuple[str, ...] = STOP_PHRASES) -> bool:
+    return _stop_phrase_match(text, phrases) is not None
+
+
+def parse_stop_duration_minutes(
+    text: str,
+    phrases: tuple[str, ...] = STOP_PHRASES,
+) -> int | None:
+    match = _stop_phrase_match(text, phrases)
+    if match is None:
+        return None
+
+    remainder = match[1]
+    if not remainder:
+        return None
+    words = remainder.split()
+    if words and words[0] in {"for", "لمده"}:
+        words = words[1:]
+    if not words:
+        return None
+
+    if len(words) == 1 and words[0] in {"hour", "hours", "hr", "hrs", "ساعه", "ساعات"}:
+        return 60
+
+    if len(words) != 2 or not words[0].isdigit():
+        return None
+    amount = int(words[0])
+    unit = words[1]
+    if amount <= 0:
+        return None
+    if unit in {"minute", "minutes", "min", "mins", "دقيقه", "دقايق", "دقائق"}:
+        return amount
+    if unit in {"hour", "hours", "hr", "hrs", "ساعه", "ساعات"}:
+        return amount * 60
+    return None
 
 
 def is_short_filler(text: str, configured_fillers: str) -> bool:

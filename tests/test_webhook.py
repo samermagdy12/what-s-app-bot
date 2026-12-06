@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ class StubGemini:
         self.classifier_result = True
         self.classifier_results: list[bool] = []
         self.classifier_error: Exception | None = None
+        self.reply_text = "تمام يا صاحبي!"
 
     async def generate(
         self,
@@ -28,7 +30,7 @@ class StubGemini:
     ) -> str:
         self.histories.append(history)
         self.generate_options.append(options)
-        return "تمام يا صاحبي!"
+        return self.reply_text
 
     async def is_group_message_addressed(
         self,
@@ -94,6 +96,11 @@ class FlakyGemini(StubGemini):
 
 
 class WebhookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        random_patcher = patch("app.main.random.random", return_value=0.99)
+        random_patcher.start()
+        self.addCleanup(random_patcher.stop)
+
     def test_ignored_message_does_not_start_typing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(
@@ -355,7 +362,7 @@ class WebhookTests(unittest.TestCase):
             self.assertEqual(len(gemini.histories), 2)
             self.assertEqual(gemini.classifier_calls, [])
 
-    def test_interleaving_member_forces_classifier_for_active_sender(self) -> None:
+    def test_interleaving_member_keeps_group_active_without_classifier(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(
                 gemini_api_key="test-key",
@@ -397,13 +404,10 @@ class WebhookTests(unittest.TestCase):
                 [response.json()["status"] for response in responses],
                 ["accepted", "accepted", "accepted"],
             )
-            self.assertEqual(
-                [message for _, message in gemini.classifier_calls],
-                ["ايه ده؟", "طب اعمل ايه؟"],
-            )
-            self.assertEqual(len(gemini.histories), 2)
+            self.assertEqual(gemini.classifier_calls, [])
+            self.assertEqual(len(gemini.histories), 3)
 
-    def test_group_ambiguous_classifier_no_fails_closed(self) -> None:
+    def test_group_followup_uses_reply_model_without_classifier(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(
                 gemini_api_key="test-key",
@@ -412,7 +416,6 @@ class WebhookTests(unittest.TestCase):
                 database_path=str(Path(directory) / "messages.db"),
             )
             gemini = StubGemini()
-            gemini.classifier_result = False
             bridge = StubBridge()
             headers = {"X-Webhook-Token": "webhook-secret"}
 
@@ -445,9 +448,9 @@ class WebhookTests(unittest.TestCase):
                 [response.json()["status"] for response in responses],
                 ["accepted", "accepted"],
             )
-            self.assertEqual(len(gemini.classifier_calls), 1)
-            self.assertEqual(len(gemini.histories), 1)
-            self.assertEqual(len(bridge.sent), 1)
+            self.assertEqual(gemini.classifier_calls, [])
+            self.assertEqual(len(gemini.histories), 2)
+            self.assertEqual(len(bridge.sent), 2)
 
     def test_ambiguous_group_message_is_ignored_when_classifier_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -489,12 +492,12 @@ class WebhookTests(unittest.TestCase):
 
             self.assertEqual(
                 [response.json()["status"] for response in responses],
-                ["accepted", "ignored"],
+                ["accepted", "accepted"],
             )
             self.assertEqual(gemini.classifier_calls, [])
-            self.assertEqual(len(gemini.histories), 1)
+            self.assertEqual(len(gemini.histories), 2)
 
-    def test_group_messages_directed_at_another_member_are_ignored(self) -> None:
+    def test_group_explicit_bot_signals_are_considered_when_other_member_is_mentioned(self) -> None:
         for extra_fields in (
             {
                 "is_mentioned": True,
@@ -538,8 +541,8 @@ class WebhookTests(unittest.TestCase):
                                 },
                             )
 
-                    self.assertEqual(response.json(), {"status": "ignored"})
-                    self.assertEqual(gemini.histories, [])
+                    self.assertEqual(response.json(), {"status": "accepted"})
+                    self.assertEqual(len(gemini.histories), 1)
 
     def test_group_messages_from_bot_sender_are_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -618,8 +621,8 @@ class WebhookTests(unittest.TestCase):
                 [response.json()["status"] for response in responses],
                 ["accepted", "accepted", "accepted"],
             )
-            self.assertEqual(len(gemini.classifier_calls), 2)
-            self.assertEqual(len(gemini.histories), 1)
+            self.assertEqual(gemini.classifier_calls, [])
+            self.assertEqual(len(gemini.histories), 3)
 
     def test_group_explicit_trigger_switches_active_sender(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -665,8 +668,8 @@ class WebhookTests(unittest.TestCase):
                 [response.json()["status"] for response in responses],
                 ["accepted", "accepted", "accepted", "accepted"],
             )
-            self.assertEqual(len(gemini.classifier_calls), 2)
-            self.assertEqual(len(gemini.histories), 3)
+            self.assertEqual(gemini.classifier_calls, [])
+            self.assertEqual(len(gemini.histories), 4)
 
     def test_group_stop_phrase_closes_active_sender_window(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1206,7 +1209,10 @@ class WebhookTests(unittest.TestCase):
             self.assertIn("Gemini usage", bridge.sent[5][1])
             self.assertIn("Usage: /usage", bridge.sent[6][1])
             self.assertIn("Paused:", bridge.sent[7][1])
-            self.assertEqual(bridge.sent[8][1], "Group intent check enabled.")
+            self.assertEqual(
+                bridge.sent[8][1],
+                "Unsolicited group replies globally enabled.",
+            )
             self.assertEqual(bridge.sent[9][1], "Usage: /intent on|off.")
             self.assertEqual(
                 bridge.sent[10][1],
@@ -1418,7 +1424,10 @@ class WebhookTests(unittest.TestCase):
             self.assertEqual(len(gemini.histories), 1)
             self.assertEqual(bridge.sent[0][1], "Replies paused. Owner commands still work.")
             self.assertEqual(bridge.sent[1][1], HELP_TEXT)
-            self.assertEqual(bridge.sent[2][1], "Group intent check disabled.")
+            self.assertEqual(
+                bridge.sent[2][1],
+                "Unsolicited group replies globally disabled.",
+            )
             self.assertEqual(bridge.sent[3][1], "Replies resumed.")
             self.assertNotIn("/pause", str(history))
             self.assertNotIn("/resume", str(history))
@@ -1464,7 +1473,7 @@ class WebhookTests(unittest.TestCase):
                     )
 
             self.assertIn("gemini-from-env", reopened_bridge.sent[0][1])
-            self.assertIn("Group intent check: off", reopened_bridge.sent[1][1])
+            self.assertIn("Unsolicited replies globally: off", reopened_bridge.sent[1][1])
             self.assertIn("Group rate limit: off", reopened_bridge.sent[1][1])
             self.assertEqual(model_status.json(), {"status": "command"})
             self.assertEqual(runtime_status.json(), {"status": "command"})
@@ -1820,6 +1829,565 @@ class WebhookTests(unittest.TestCase):
             self.assertEqual(response.json(), {"status": "accepted"})
             self.assertEqual(len(gemini.histories), 1)
             self.assertEqual(len(bridge.sent), 1)
+
+    def test_owner_stop_phrase_mutes_silently_and_non_owner_does_not_mute(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=str(Path(directory) / "messages.db"),
+                owner_numbers="123@lid",
+            )
+            gemini = StubGemini()
+            bridge = StubBridge()
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    headers = {"X-Webhook-Token": "webhook-secret"}
+                    with self.assertLogs("app.main", level="INFO") as logs:
+                        owner_stop = client.post(
+                            "/webhooks/whatsapp",
+                            headers=headers,
+                            json={
+                                "message_id": "owner-stop",
+                                "chat_id": "private-chat",
+                                "sender_id": "123@lid",
+                                "sender_name": "Owner",
+                                "text": "إسكت ٣٠ دقيقة",
+                                "is_group": False,
+                            },
+                        )
+                    non_owner_stop = client.post(
+                        "/webhooks/whatsapp",
+                        headers=headers,
+                        json={
+                            "message_id": "non-owner-stop",
+                            "chat_id": "other-private-chat",
+                            "sender_id": "other@s.whatsapp.net",
+                            "text": "be quiet",
+                            "is_group": False,
+                        },
+                    )
+                    owner_muted = client.app.state.store.is_chat_muted("private-chat")
+                    non_owner_muted = client.app.state.store.is_chat_muted(
+                        "other-private-chat"
+                    )
+
+            self.assertEqual(owner_stop.json(), {"status": "ignored"})
+            self.assertEqual(non_owner_stop.json(), {"status": "ignored"})
+            self.assertTrue(owner_muted)
+            self.assertFalse(non_owner_muted)
+            self.assertEqual(gemini.histories, [])
+            self.assertEqual(gemini.classifier_calls, [])
+            self.assertEqual(bridge.sent, [])
+            self.assertIn("reason=owner_stop_phrase_mute", "\n".join(logs.output))
+            self.assertNotIn("إسكت", "\n".join(logs.output))
+            self.assertNotIn("123@lid", "\n".join(logs.output))
+
+    def test_muted_chat_ignores_non_owner_but_owner_trigger_and_commands_work(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=str(Path(directory) / "messages.db"),
+                owner_numbers="123@lid",
+            )
+            gemini = StubGemini()
+            bridge = StubBridge()
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    headers = {"X-Webhook-Token": "webhook-secret"}
+
+                    def post(
+                        message_id: str,
+                        sender_id: str,
+                        text: str,
+                    ) -> httpx.Response:
+                        return client.post(
+                            "/webhooks/whatsapp",
+                            headers=headers,
+                            json={
+                                "message_id": message_id,
+                                "chat_id": "private-chat",
+                                "sender_id": sender_id,
+                                "sender_name": "Owner",
+                                "text": text,
+                                "is_group": False,
+                            },
+                        )
+
+                    muted = post("mute-command", "123@lid", "/mute")
+                    non_owner_trigger = post(
+                        "non-owner-trigger",
+                        "other@s.whatsapp.net",
+                        "جمبلياص؟",
+                    )
+                    still_muted_after_non_owner = (
+                        client.app.state.store.is_chat_muted("private-chat")
+                    )
+                    owner_chatter = post("owner-chatter", "123@lid", "Good morning")
+                    still_muted_after_owner_chatter = (
+                        client.app.state.store.is_chat_muted("private-chat")
+                    )
+                    owner_list = post("muted-command", "123@lid", "/muted")
+                    trigger_unmute = post("owner-trigger", "123@lid", "جمبلياص؟")
+                    timed_mute = post("timed-mute", "123@lid", "/mute 30")
+                    command_unmute = post("command-unmute", "123@lid", "/unmute")
+                    final_muted = client.app.state.store.is_chat_muted("private-chat")
+
+            self.assertEqual(muted.json(), {"status": "command"})
+            self.assertEqual(non_owner_trigger.json(), {"status": "ignored"})
+            self.assertEqual(owner_chatter.json(), {"status": "ignored"})
+            self.assertEqual(owner_list.json(), {"status": "command"})
+            self.assertEqual(trigger_unmute.json(), {"status": "accepted"})
+            self.assertEqual(timed_mute.json(), {"status": "command"})
+            self.assertEqual(command_unmute.json(), {"status": "command"})
+            self.assertTrue(still_muted_after_non_owner)
+            self.assertTrue(still_muted_after_owner_chatter)
+            self.assertFalse(final_muted)
+            self.assertEqual(len(gemini.histories), 1)
+            self.assertEqual(gemini.classifier_calls, [])
+            self.assertIn("Owner", bridge.sent[1][1])
+            self.assertNotIn("private-chat", bridge.sent[1][1])
+            self.assertNotIn("123@lid", bridge.sent[1][1])
+            self.assertEqual(bridge.sent[-1][1], "Chat unmuted.")
+
+    def test_model_silent_sentinel_is_never_sent_or_stored(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=str(Path(directory) / "messages.db"),
+            )
+            gemini = StubGemini()
+            gemini.reply_text = " \n[SILENT]\n "
+            bridge = StubBridge()
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    headers = {"X-Webhook-Token": "webhook-secret"}
+                    with self.assertLogs("app.main", level="INFO") as logs:
+                        silent_response = client.post(
+                            "/webhooks/whatsapp",
+                            headers=headers,
+                            json={
+                                "message_id": "silent-reply",
+                                "chat_id": "private-chat",
+                                "sender_id": "sender",
+                                "text": "Question?",
+                                "is_group": False,
+                            },
+                        )
+                    gemini.reply_text = "Answer [SILENT] safely."
+                    normal_response = client.post(
+                        "/webhooks/whatsapp",
+                        headers=headers,
+                        json={
+                            "message_id": "stray-silent-token",
+                            "chat_id": "private-chat",
+                            "sender_id": "sender",
+                            "text": "Another question?",
+                            "is_group": False,
+                        },
+                    )
+                    history = client.app.state.store.history(
+                        "private-chat",
+                        False,
+                        None,
+                    )
+
+            self.assertEqual(silent_response.json(), {"status": "accepted"})
+            self.assertEqual(normal_response.json(), {"status": "accepted"})
+            self.assertIn("reason=model_silent", "\n".join(logs.output))
+            self.assertEqual(
+                bridge.sent,
+                [("private-chat", "Answer safely")],
+            )
+            self.assertEqual(
+                [item for item in history if item["role"] == "assistant"],
+                [{"role": "assistant", "content": "Answer safely"}],
+            )
+            self.assertNotIn("[SILENT]", str(history))
+
+    def test_muted_group_only_unmutes_for_owner_mention_or_reply_to_bot(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=str(Path(directory) / "messages.db"),
+                owner_numbers="123@lid",
+            )
+            gemini = StubGemini()
+            bridge = StubBridge()
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    headers = {"X-Webhook-Token": "webhook-secret"}
+
+                    def post(
+                        message_id: str,
+                        sender_id: str,
+                        text: str,
+                        **extra_fields: object,
+                    ) -> httpx.Response:
+                        return client.post(
+                            "/webhooks/whatsapp",
+                            headers=headers,
+                            json={
+                                "message_id": message_id,
+                                "chat_id": "group@g.us",
+                                "sender_id": sender_id,
+                                "text": text,
+                                "is_group": True,
+                                **extra_fields,
+                            },
+                        )
+
+                    post("mute-group-mention", "123@lid", "/mute")
+                    non_owner_mention = post(
+                        "non-owner-group-mention",
+                        "other@s.whatsapp.net",
+                        "@Bot help",
+                        is_mentioned=True,
+                        mentioned_jids=["bot@s.whatsapp.net"],
+                        bot_jids=["bot@s.whatsapp.net"],
+                    )
+                    owner_mention = post(
+                        "owner-group-mention",
+                        "123@lid",
+                        "@Bot help",
+                        is_mentioned=True,
+                        mentioned_jids=["bot@s.whatsapp.net"],
+                        bot_jids=["bot@s.whatsapp.net"],
+                    )
+                    post("mute-group-reply", "123@lid", "/mute")
+                    owner_reply = post(
+                        "owner-group-reply",
+                        "123@lid",
+                        "Please answer this",
+                        quoted_message_id="bot-message",
+                        quoted_participant="bot@s.whatsapp.net",
+                        bot_jids=["bot@s.whatsapp.net"],
+                    )
+
+            self.assertEqual(non_owner_mention.json(), {"status": "ignored"})
+            self.assertEqual(owner_mention.json(), {"status": "accepted"})
+            self.assertEqual(owner_reply.json(), {"status": "accepted"})
+            self.assertEqual(len(gemini.histories), 2)
+            self.assertEqual(gemini.classifier_calls, [])
+
+    def test_group_auto_reply_uses_recent_group_context_and_skip_sends_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=str(Path(directory) / "messages.db"),
+                punct_strip_probability=0,
+            )
+            gemini = StubGemini()
+            bridge = StubBridge()
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    headers = {"X-Webhook-Token": "webhook-secret"}
+
+                    for message_id, sender_id, sender_name, text in (
+                        (
+                            "prior-a",
+                            "member-a",
+                            "Alice",
+                            "Alice mentioned the weekend plan",
+                        ),
+                        (
+                            "prior-b",
+                            "member-b",
+                            "Bob",
+                            "Bob has another idea for the trip",
+                        ),
+                    ):
+                        response = client.post(
+                            "/webhooks/whatsapp",
+                            headers=headers,
+                            json={
+                                "message_id": message_id,
+                                "chat_id": "group@g.us",
+                                "sender_id": sender_id,
+                                "sender_name": sender_name,
+                                "text": text,
+                                "is_group": True,
+                            },
+                        )
+                        self.assertEqual(response.json(), {"status": "ignored"})
+
+                    gemini.reply_text = " \nSKIP\n "
+                    with patch("app.policy.random.random", return_value=0.1):
+                        response = client.post(
+                            "/webhooks/whatsapp",
+                            headers=headers,
+                            json={
+                                "message_id": "unsolicited",
+                                "chat_id": "group@g.us",
+                                "sender_id": "member-c",
+                                "sender_name": "Casey",
+                                "text": "Casey added a longer message about the plan",
+                                "is_group": True,
+                            },
+                        )
+                    history = client.app.state.store.history(
+                        "group@g.us",
+                        True,
+                        None,
+                    )
+
+            self.assertEqual(response.json(), {"status": "accepted"})
+            self.assertEqual(
+                [item["content"] for item in gemini.histories[0]],
+                [
+                    "Alice: Alice mentioned the weekend plan",
+                    "Bob: Bob has another idea for the trip",
+                    "Casey: Casey added a longer message about the plan",
+                ],
+            )
+            self.assertEqual(bridge.sent, [])
+            self.assertFalse(any(item["role"] == "assistant" for item in history))
+            self.assertEqual(gemini.classifier_calls, [])
+
+    def test_group_active_window_and_autoreply_commands_are_per_group(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "messages.db")
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=path,
+                owner_numbers="123@lid",
+            )
+            gemini = StubGemini()
+            bridge = StubBridge()
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    headers = {"X-Webhook-Token": "webhook-secret"}
+
+                    def post(
+                        message_id: str,
+                        sender_id: str,
+                        text: str,
+                        chat_id: str = "group@g.us",
+                    ) -> httpx.Response:
+                        return client.post(
+                            "/webhooks/whatsapp",
+                            headers=headers,
+                            json={
+                                "message_id": message_id,
+                                "chat_id": chat_id,
+                                "sender_id": sender_id,
+                                "text": text,
+                                "is_group": True,
+                            },
+                        )
+
+                    first = post(
+                        "first-trigger",
+                        "member-a",
+                        "جمبلياص صباح الخير",
+                    )
+                    active_short_message = post(
+                        "active-short",
+                        "member-b",
+                        "ok",
+                    )
+                    disabled = post("autoreply-off", "123@lid", "/autoreply off")
+                    status = post("status", "123@lid", "/status")
+                    usage = post("usage", "123@lid", "/usage")
+                    reply_while_off = post(
+                        "explicit-while-off",
+                        "member-c",
+                        "جمبلياص ممكن تساعد؟",
+                    )
+
+                reopened = MessageStore(path)
+                state = reopened.get_group_reply_state(
+                    "group@g.us",
+                    datetime.now(timezone.utc) - timedelta(hours=1),
+                )
+
+            self.assertEqual(first.json(), {"status": "accepted"})
+            self.assertEqual(active_short_message.json(), {"status": "accepted"})
+            self.assertEqual(disabled.json(), {"status": "command"})
+            self.assertEqual(status.json(), {"status": "command"})
+            self.assertEqual(usage.json(), {"status": "command"})
+            self.assertIn("Group auto-reply (this group): off", bridge.sent[3][1])
+            self.assertIn("Group auto-reply (this group): off", bridge.sent[4][1])
+            self.assertEqual(reply_while_off.json(), {"status": "accepted"})
+            self.assertFalse(state["auto_reply_enabled"])
+            self.assertEqual(len(gemini.histories), 3)
+            self.assertEqual(gemini.classifier_calls, [])
+
+    def test_successful_unsolicited_reply_updates_hourly_state(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=str(Path(directory) / "messages.db"),
+                punct_strip_probability=0,
+            )
+            gemini = StubGemini()
+            gemini.reply_text = "Useful thought."
+            bridge = StubBridge()
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+                patch("app.policy.random.random", return_value=0.1),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    response = client.post(
+                        "/webhooks/whatsapp",
+                        headers={"X-Webhook-Token": "webhook-secret"},
+                        json={
+                            "message_id": "auto-reply-event",
+                            "chat_id": "group@g.us",
+                            "sender_id": "member",
+                            "text": "The group has been discussing a useful topic",
+                            "is_group": True,
+                        },
+                    )
+                    state = client.app.state.store.get_group_reply_state(
+                        "group@g.us",
+                        datetime.now(timezone.utc) - timedelta(hours=1),
+                    )
+
+            self.assertEqual(response.json(), {"status": "accepted"})
+            self.assertEqual(bridge.sent, [("group@g.us", "Useful thought")])
+            self.assertEqual(state["auto_replies_last_hour"], 1)
+            self.assertIsNotNone(state["active_until"])
+
+    def test_private_reply_is_cleaned_before_send_and_history_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=str(Path(directory) / "messages.db"),
+                punct_strip_probability=0,
+            )
+            gemini = StubGemini()
+            gemini.reply_text = "First sentence. Second??"
+            bridge = StubBridge()
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    response = client.post(
+                        "/webhooks/whatsapp",
+                        headers={"X-Webhook-Token": "webhook-secret"},
+                        json={
+                            "message_id": "punctuation-reply",
+                            "chat_id": "private-chat",
+                            "sender_id": "sender",
+                            "text": "What do you think?",
+                            "is_group": False,
+                        },
+                    )
+                    history = client.app.state.store.history(
+                        "private-chat",
+                        False,
+                        None,
+                    )
+
+            self.assertEqual(response.json(), {"status": "accepted"})
+            self.assertEqual(bridge.sent, [("private-chat", "First sentence\nSecond?")])
+            self.assertEqual(
+                [item["content"] for item in history if item["role"] == "assistant"],
+                ["First sentence\nSecond?"],
+            )
+
+    def test_trailing_mark_stripping_uses_configured_probability(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                gemini_api_key="test-key",
+                webhook_token="webhook-secret",
+                bridge_token="bridge-secret",
+                database_path=str(Path(directory) / "messages.db"),
+                punct_strip_probability=0.7,
+            )
+            gemini = StubGemini()
+            bridge = StubBridge()
+            with (
+                patch("app.main.GeminiClient", return_value=gemini),
+                patch("app.main.WhatsAppBridge", return_value=bridge),
+            ):
+                from app.main import create_app
+
+                with TestClient(create_app(settings)) as client:
+                    with patch("app.main.random.random", return_value=0.69):
+                        stripped = client.post(
+                            "/webhooks/whatsapp",
+                            headers={"X-Webhook-Token": "webhook-secret"},
+                            json={
+                                "message_id": "strip-mark",
+                                "chat_id": "private-chat",
+                                "sender_id": "sender",
+                                "text": "Question?",
+                                "is_group": False,
+                            },
+                        )
+                    gemini.reply_text = "Sure!"
+                    with patch("app.main.random.random", return_value=0.7):
+                        kept = client.post(
+                            "/webhooks/whatsapp",
+                            headers={"X-Webhook-Token": "webhook-secret"},
+                            json={
+                                "message_id": "keep-mark",
+                                "chat_id": "private-chat",
+                                "sender_id": "sender",
+                                "text": "Another question?",
+                                "is_group": False,
+                            },
+                        )
+
+            self.assertEqual(stripped.json(), {"status": "accepted"})
+            self.assertEqual(kept.json(), {"status": "accepted"})
+            self.assertEqual(
+                bridge.sent,
+                [("private-chat", "تمام يا صاحبي"), ("private-chat", "Sure!")],
+            )
 
 
 if __name__ == "__main__":

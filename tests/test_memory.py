@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -174,6 +175,91 @@ class MemoryDatabaseTests(unittest.TestCase):
             ),
             ["Prefers morning calls"],
         )
+
+    def test_chat_mutes_persist_expire_and_list_only_safe_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "memory.db")
+            store = MessageStore(path)
+            now = datetime.now(timezone.utc)
+            store.set_chat_mute("person@s.whatsapp.net", False, "Alice", None)
+            store.set_chat_mute(
+                "group@g.us",
+                True,
+                "Owner display name",
+                now + timedelta(minutes=5),
+            )
+
+            reopened = MessageStore(path)
+            self.assertTrue(reopened.is_chat_muted("person@s.whatsapp.net", now))
+            self.assertTrue(reopened.is_chat_muted("group@g.us", now))
+            self.assertFalse(
+                reopened.is_chat_muted(
+                    "group@g.us",
+                    now + timedelta(minutes=6),
+                )
+            )
+            self.assertEqual(
+                reopened.list_muted_chat_labels(now),
+                ["Alice"],
+            )
+            self.assertNotIn(
+                "person@s.whatsapp.net",
+                str(reopened.list_muted_chat_labels(now)),
+            )
+            reopened.unmute_chat("person@s.whatsapp.net")
+            self.assertFalse(reopened.is_chat_muted("person@s.whatsapp.net", now))
+
+    def test_group_auto_reply_state_persists_window_setting_and_hourly_events(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "memory.db")
+            store = MessageStore(path)
+            store.add_assistant_message(
+                "group@g.us",
+                True,
+                "A group reply",
+                active_window_seconds=180,
+                unsolicited=True,
+            )
+            store.set_group_auto_reply_enabled("group@g.us", False)
+
+            reopened = MessageStore(path)
+            state = reopened.get_group_reply_state(
+                "group@g.us",
+                datetime.now(timezone.utc) - timedelta(hours=1),
+            )
+
+            self.assertFalse(state["auto_reply_enabled"])
+            self.assertIsNotNone(state["last_bot_message_at"])
+            self.assertIsNotNone(state["active_until"])
+            self.assertEqual(state["auto_replies_last_hour"], 1)
+            other_state = reopened.get_group_reply_state(
+                "another-group@g.us",
+                datetime.now(timezone.utc) - timedelta(hours=1),
+            )
+            self.assertTrue(other_state["auto_reply_enabled"])
+            self.assertEqual(other_state["auto_replies_last_hour"], 0)
+
+    def test_group_auto_reply_state_backfills_last_reply_from_existing_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = MessageStore(str(Path(directory) / "memory.db"))
+            store.add_assistant_message("group@g.us", True, "Legacy reply")
+            connection = sqlite3.connect(store.path)
+            try:
+                connection.execute(
+                    "DELETE FROM group_reply_state WHERE chat_id = ?",
+                    ("group@g.us",),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            state = store.get_group_reply_state(
+                "group@g.us",
+                datetime.now(timezone.utc) - timedelta(hours=1),
+                active_window_seconds=180,
+            )
+
+            self.assertIsNotNone(state["last_bot_message_at"])
+            self.assertIsNotNone(state["active_until"])
 
 
 class MemoryGemini:

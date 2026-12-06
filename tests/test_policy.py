@@ -9,10 +9,15 @@ from unittest.mock import patch
 from app.config import Settings
 from app.database import MessageStore
 from app.policy import (
+    GroupMessageContext,
+    GroupReplyState,
     ReplyStatus,
+    has_explicit_group_signal,
     is_conversation_active,
     is_short_filler,
     is_stop_phrase,
+    parse_stop_duration_minutes,
+    should_consider_reply,
     should_quote_reply,
     should_reply,
 )
@@ -31,7 +36,15 @@ class ReplyPolicyTests(unittest.TestCase):
         settings = Settings(_env_file=None)
         self.assertEqual(settings.group_max_replies, 0)
         self.assertEqual(settings.group_window_minutes, 10)
-        self.assertEqual(settings.group_followup_minutes, 3)
+        self.assertEqual(settings.active_window_seconds, 180)
+        self.assertEqual(settings.group_cooldown_seconds, 120)
+        self.assertEqual(settings.auto_reply_window_seconds, 3600)
+        self.assertEqual(settings.auto_reply_min_message_chars, 15)
+        self.assertEqual(settings.auto_reply_history_limit, 10)
+        self.assertEqual(settings.max_auto_replies_per_hour, 6)
+        self.assertEqual(settings.auto_reply_probability, 0.25)
+        self.assertEqual(settings.punct_strip_probability, 0.7)
+        self.assertEqual(settings.mute_default_minutes, 0)
         self.assertTrue(settings.group_ai_intent_check)
         self.assertEqual(settings.history_token_budget, 6000)
         self.assertEqual(settings.group_history_token_budget, 4000)
@@ -40,6 +53,11 @@ class ReplyPolicyTests(unittest.TestCase):
         with patch.dict(os.environ, {"GROUP_MAX_REPLIES": ""}):
             settings = Settings(_env_file=None)
         self.assertEqual(settings.group_max_replies, 0)
+
+    def test_empty_thinking_budget_uses_model_default(self) -> None:
+        with patch.dict(os.environ, {"GEMINI_THINKING_BUDGET": ""}):
+            settings = Settings(_env_file=None)
+        self.assertIsNone(settings.gemini_thinking_budget)
 
     def test_quote_mode_selects_group_and_conditional_private_quotes(self) -> None:
         self.assertTrue(
@@ -117,6 +135,125 @@ class ReplyPolicyTests(unittest.TestCase):
                 bot_name="إِحْمَدَىة",
             )
         )
+
+    def test_group_auto_reply_always_considers_explicit_signals_and_owner(self) -> None:
+        state = GroupReplyState(
+            last_bot_message_at=None,
+            active_until=None,
+            auto_reply_enabled=False,
+            auto_replies_last_hour=10,
+            now=datetime.now(timezone.utc),
+            cooldown_seconds=120,
+            min_message_chars=15,
+            max_auto_replies_per_hour=6,
+            probability=0,
+        )
+        messages = (
+            GroupMessageContext("Hi", "جمبلياص", is_mentioned=True),
+            GroupMessageContext("Hi", "جمبلياص", is_reply_to_bot=True),
+            GroupMessageContext("Hi", "جمبلياص", is_owner=True),
+            GroupMessageContext("يا جمبلياص", "جمبلياص"),
+        )
+        for message in messages:
+            with self.subTest(message=message):
+                self.assertTrue(has_explicit_group_signal(message))
+                self.assertTrue(should_consider_reply(message, state))
+
+    def test_group_auto_reply_uses_active_window_before_random_filters(self) -> None:
+        now = datetime.now(timezone.utc)
+        message = GroupMessageContext(
+            "ok",
+            "جمبلياص",
+            is_sticker=True,
+            is_filler=True,
+        )
+        state = GroupReplyState(
+            last_bot_message_at=now,
+            active_until=now + timedelta(seconds=1),
+            auto_reply_enabled=False,
+            auto_replies_last_hour=6,
+            now=now,
+            cooldown_seconds=120,
+            min_message_chars=15,
+            max_auto_replies_per_hour=6,
+            probability=0,
+        )
+        self.assertTrue(should_consider_reply(message, state))
+
+    def test_group_random_reply_requires_all_gates_and_probability(self) -> None:
+        now = datetime.now(timezone.utc)
+        message = GroupMessageContext(
+            "Someone shared a long update about the weekend plans",
+            "جمبلياص",
+        )
+        eligible_state = GroupReplyState(
+            last_bot_message_at=now - timedelta(seconds=121),
+            active_until=now - timedelta(seconds=1),
+            auto_reply_enabled=True,
+            auto_replies_last_hour=5,
+            now=now,
+            cooldown_seconds=120,
+            min_message_chars=15,
+            max_auto_replies_per_hour=6,
+            probability=0.25,
+        )
+        with patch("app.policy.random.random", return_value=0.1):
+            self.assertTrue(should_consider_reply(message, eligible_state))
+        with patch("app.policy.random.random", return_value=0.3):
+            self.assertFalse(should_consider_reply(message, eligible_state))
+
+        rejected_states = (
+            GroupReplyState(
+                last_bot_message_at=now - timedelta(seconds=10),
+                active_until=None,
+                auto_reply_enabled=True,
+                auto_replies_last_hour=0,
+                now=now,
+                cooldown_seconds=120,
+                min_message_chars=15,
+                max_auto_replies_per_hour=6,
+                probability=1,
+            ),
+            GroupReplyState(
+                last_bot_message_at=now - timedelta(seconds=121),
+                active_until=None,
+                auto_reply_enabled=False,
+                auto_replies_last_hour=0,
+                now=now,
+                cooldown_seconds=120,
+                min_message_chars=15,
+                max_auto_replies_per_hour=6,
+                probability=1,
+            ),
+            GroupReplyState(
+                last_bot_message_at=now - timedelta(seconds=121),
+                active_until=None,
+                auto_reply_enabled=True,
+                auto_replies_last_hour=6,
+                now=now,
+                cooldown_seconds=120,
+                min_message_chars=15,
+                max_auto_replies_per_hour=6,
+                probability=1,
+            ),
+        )
+        short_or_non_text = (
+            GroupMessageContext("ok", "جمبلياص"),
+            GroupMessageContext("😀😂👍", "جمبلياص"),
+            GroupMessageContext("https://example.com/a/very/long/link", "جمبلياص"),
+            GroupMessageContext("example.com/with/a/long/path", "جمبلياص"),
+            GroupMessageContext(
+                "A sufficiently long sticker message",
+                "جمبلياص",
+                is_sticker=True,
+            ),
+        )
+        for state in rejected_states:
+            with self.subTest(state=state):
+                self.assertFalse(should_consider_reply(message, state))
+        for candidate in short_or_non_text:
+            with self.subTest(candidate=candidate):
+                self.assertFalse(should_consider_reply(candidate, eligible_state))
 
     def test_group_without_bot_name_or_other_trigger_is_ignored(self) -> None:
         self.assertFalse(
@@ -336,7 +473,7 @@ class ReplyPolicyTests(unittest.TestCase):
         )
 
     def test_stop_phrases_end_private_window(self) -> None:
-        for text in ("اسكت", "كفاية!", "STOP"):
+        for text in ("اسكت", "كفاية!", "STOP", "بس كده", "shut up"):
             self.assertTrue(is_stop_phrase(text))
             self.assertFalse(
                 should_reply(
@@ -348,6 +485,27 @@ class ReplyPolicyTests(unittest.TestCase):
                 )
             )
         self.assertFalse(is_stop_phrase("مش كفاية"))
+
+    def test_stop_phrases_normalize_arabic_and_match_short_prefixes(self) -> None:
+        for text in (
+            "إِسْكُت",
+            "اسكت ٣٠ دقيقة",
+            "كفاية بقى",
+            "بس كده يا ريت",
+            "stop for 30 minutes",
+            "be quiet now",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(is_stop_phrase(text))
+        self.assertFalse(is_stop_phrase("We should stop discussing this"))
+        self.assertTrue(is_stop_phrase("halt please", ("halt",)))
+
+    def test_stop_phrase_duration_parsing_supports_arabic_and_english(self) -> None:
+        self.assertEqual(parse_stop_duration_minutes("اسكت ساعة"), 60)
+        self.assertEqual(parse_stop_duration_minutes("اسكت ٣٠ دقيقة"), 30)
+        self.assertEqual(parse_stop_duration_minutes("stop for 30 minutes"), 30)
+        self.assertEqual(parse_stop_duration_minutes("be quiet for 2 hours"), 120)
+        self.assertIsNone(parse_stop_duration_minutes("كفاية"))
 
 
 class MessageStoreTests(unittest.TestCase):
